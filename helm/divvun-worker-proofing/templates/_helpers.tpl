@@ -1,7 +1,7 @@
 {{/*
 Expand the name of the chart.
 */}}
-{{- define "divvun-worker-grammar.name" -}}
+{{- define "divvun-worker-proofing.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
@@ -10,7 +10,7 @@ Create a default fully qualified app name.
 We truncate at 63 chars because some Kubernetes name fields are limited to this (by the DNS naming spec).
 If release name contains chart name it will be used as a full name.
 */}}
-{{- define "divvun-worker-grammar.fullname" -}}
+{{- define "divvun-worker-proofing.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -26,16 +26,16 @@ If release name contains chart name it will be used as a full name.
 {{/*
 Create chart name and version as used by the chart label.
 */}}
-{{- define "divvun-worker-grammar.chart" -}}
+{{- define "divvun-worker-proofing.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Common labels
 */}}
-{{- define "divvun-worker-grammar.labels" -}}
-helm.sh/chart: {{ include "divvun-worker-grammar.chart" . }}
-{{ include "divvun-worker-grammar.selectorLabels" . }}
+{{- define "divvun-worker-proofing.labels" -}}
+helm.sh/chart: {{ include "divvun-worker-proofing.chart" . }}
+{{ include "divvun-worker-proofing.selectorLabels" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
@@ -45,7 +45,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{/*
 Selector labels
 */}}
-{{- define "divvun-worker-grammar.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "divvun-worker-grammar.name" . }}
+{{- define "divvun-worker-proofing.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "divvun-worker-proofing.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}

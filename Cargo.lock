@@ -909,8 +909,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "divvun-worker-grammar"
-version = "0.2.1"
+name = "divvun-worker-proofing"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

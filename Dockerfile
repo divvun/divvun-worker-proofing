@@ -51,15 +51,15 @@ RUN dpkg --add-architecture amd64 && \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the binary from builder stage
-COPY --from=builder /usr/src/app/target/x86_64-unknown-linux-gnu/release/divvun-worker-grammar /usr/local/bin/divvun-worker-grammar
+COPY --from=builder /usr/src/app/target/x86_64-unknown-linux-gnu/release/divvun-worker-proofing /usr/local/bin/divvun-worker-proofing
 
 # Create non-root user
-RUN useradd -r -u 1000 grammar
+RUN useradd -r -u 1000 proofing
 
 # Create data directory and set permissions
-RUN mkdir -p /data && chown grammar:grammar /data
+RUN mkdir -p /data && chown proofing:proofing /data
 
-USER grammar
+USER proofing
 
 EXPOSE 4000
 
@@ -67,4 +67,4 @@ EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:4000/health || exit 1
 
-ENTRYPOINT ["/usr/local/bin/divvun-worker-grammar"]
+ENTRYPOINT ["/usr/local/bin/divvun-worker-proofing"]

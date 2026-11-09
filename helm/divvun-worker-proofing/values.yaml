@@ -1,4 +1,4 @@
-# Default values for divvun-worker-grammar.
+# Default values for divvun-worker-proofing.
 replicaCount: 1
 
 # Superseded ReplicaSets to keep. 10 is the Kubernetes default.
@@ -11,7 +11,7 @@ revisionHistoryLimit: 10
 strategy: {}
 
 image:
-  repository: ghcr.io/divvun/divvun-worker-grammar
+  repository: ghcr.io/divvun/divvun-worker-proofing
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: "latest"
@@ -87,7 +87,7 @@ readinessProbe:
 startupProbe: {}
 
 # Extra container env, appended after HOST/PORT/DEFAULT_LANGUAGE.
-# List form: [{name: RUST_LOG, value: "divvun_worker_grammar=debug"}]
+# List form: [{name: RUST_LOG, value: "divvun_worker_proofing=debug"}]
 env: []
 
 nodeSelector: {}

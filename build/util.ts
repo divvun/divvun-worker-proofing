@@ -95,7 +95,7 @@ export async function stripBinary(
 ): Promise<void> {
   const buildType = debug ? "debug" : "release";
   const targetPath = target ? `${target}/` : "";
-  const binaryPath = `./target/${targetPath}${buildType}/divvun-worker-grammar`;
+  const binaryPath = `./target/${targetPath}${buildType}/divvun-worker-proofing`;
 
   console.log(cyan("Stripping binary: ") + dim(binaryPath));
   await exec(["strip", "-x", "-S", binaryPath]);

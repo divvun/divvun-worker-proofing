@@ -1,4 +1,4 @@
-# divvun-worker-grammar
+# divvun-worker-proofing
 
 ## Building
 
@@ -13,7 +13,7 @@ just build-linux
 ## Usage
 
 ```
-divvun-worker-grammar path/to/some.drb
+divvun-worker-proofing path/to/some.drb
 ```
 
 ## Configuration

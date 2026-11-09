@@ -2,9 +2,9 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "divvun-worker-grammar.fullname" . }}
+  name: {{ include "divvun-worker-proofing.fullname" . }}
   labels:
-    {{- include "divvun-worker-grammar.labels" . | nindent 4 }}
+    {{- include "divvun-worker-proofing.labels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -30,7 +30,7 @@ spec:
             pathType: {{ .pathType }}
             backend:
               service:
-                name: {{ include "divvun-worker-grammar.fullname" $ }}
+                name: {{ include "divvun-worker-proofing.fullname" $ }}
                 port:
                   number: {{ $.Values.service.port }}
           {{- end }}
