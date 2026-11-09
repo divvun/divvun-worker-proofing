@@ -19,12 +19,21 @@ image:
 nameOverride: ""
 fullnameOverride: ""
 
-# Grammar configuration
-grammar:
-  # The filename of the .drb bundle file in the NFS volume
-  bundleFilename: "bundle.drb"
-  # Optional: Default language for localizations (overrides bundle filename)
+# The proofing bundle the worker serves, the Pahkat package
+# main/proofing-<tag>. The init container installs the newest release on the
+# channel, and pahkat-k8s and Reloader restart the worker when the channel
+# offers another.
+proofing:
+  # The language tag the bundle is named for, such as se for lang-sme.
+  # Required.
+  tag: ""
+  # stable, testing or dev.
+  channel: stable
+  # Default language for localizations. Empty takes the tag.
   defaultLanguage: ""
+
+pahkat:
+  server: https://pahkat-3.giellalt.org/
 
 service:
   type: ClusterIP
@@ -36,33 +45,29 @@ ingress:
     # kubernetes.io/ingress.class: nginx
     # kubernetes.io/tls-acme: "true"
   hosts:
-    - host: grammar.example.local
+    - host: proofing.example.local
       paths:
         - path: /
           pathType: Prefix
   tls: []
-  #  - secretName: grammar-tls
+  #  - secretName: proofing-tls
   #    hosts:
-  #      - grammar.example.local
+  #      - proofing.example.local
 
-# Persistence configuration
-persistence:
-  # Enable persistent storage (set to false for testing with emptyDir)
-  enabled: true
-  # Name of existing PVC to use (must be pre-created)
-  existingClaim: "grammar-data"
+# The emptyDir at /data the init container installs the bundle into. While it
+# installs, the volume holds the downloaded box and the unpacked bundle, and
+# se's .drb alone is about 1.4 GB.
+storage:
+  sizeLimit: 3Gi
 
-resources: {}
-  # We usually recommend not to specify default resources and to leave this as a conscious
-  # choice for the user. This also increases chances charts run on environments with little
-  # resources, such as Minikube. If you do want to specify resources, uncomment the following
-  # lines, adjust them as necessary, and remove the curly braces after 'resources:'.
-  # limits:
-  #   cpu: 500m
-  #   memory: 512Mi
-  # requests:
-  #   cpu: 250m
-  #   memory: 256Mi
+# Both the init container and the worker take these. The volume counts toward
+# the pod's ephemeral storage, so the request leaves room for the bundle and
+# the limit for the containers' own writes and logs besides.
+resources:
+  requests:
+    ephemeral-storage: 3Gi
+  limits:
+    ephemeral-storage: 4Gi
 
 livenessProbe:
   httpGet:

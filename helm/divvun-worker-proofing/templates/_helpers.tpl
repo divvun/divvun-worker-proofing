@@ -49,3 +49,29 @@ Selector labels
 app.kubernetes.io/name: {{ include "divvun-worker-proofing.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+{{/*
+The Pahkat package of the proofing bundle the worker serves.
+*/}}
+{{- define "divvun-worker-proofing.package" -}}
+main/proofing-{{ required "proofing.tag is required" .Values.proofing.tag }}
+{{- end }}
+
+{{/*
+The channel the init container installs the package from.
+*/}}
+{{- define "divvun-worker-proofing.channel" -}}
+{{- $channel := .Values.proofing.channel }}
+{{- if not (has $channel (list "stable" "testing" "dev")) }}
+{{- fail (printf "proofing.channel must be stable, testing or dev, not %q" $channel) }}
+{{- end }}
+{{- $channel }}
+{{- end }}
+
+{{/*
+The ConfigMap pahkat-k8s keeps for the package and channel (k8s.configmap),
+which Reloader watches to restart the worker when the channel offers another
+release.
+*/}}
+{{- define "divvun-worker-proofing.configmap" -}}
+pahkat.main.proofing-{{ .Values.proofing.tag }}.{{ include "divvun-worker-proofing.channel" . }}
+{{- end }}

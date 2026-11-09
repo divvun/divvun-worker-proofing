@@ -4,6 +4,10 @@ metadata:
   name: {{ include "divvun-worker-proofing.fullname" . }}
   labels:
     {{- include "divvun-worker-proofing.labels" . | nindent 4 }}
+  annotations:
+    pahkat.divvun.no/package: {{ include "divvun-worker-proofing.package" . | quote }}
+    pahkat.divvun.no/channel: {{ include "divvun-worker-proofing.channel" . | quote }}
+    configmap.reloader.stakater.com/reload: {{ include "divvun-worker-proofing.configmap" . | quote }}
 spec:
   replicas: {{ .Values.replicaCount }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
@@ -19,6 +23,33 @@ spec:
       labels:
         {{- include "divvun-worker-proofing.selectorLabels" . | nindent 8 }}
     spec:
+      initContainers:
+        # Installs the newest release of the package on the channel into the
+        # pod's volume (k8s.workload). The volume outlives this container when
+        # the pod restarts, and `init` refuses a directory that already has a
+        # config, so it runs only on the first start.
+        - name: install
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              test -e /data/config.styx || pahkat --dir /data init --server "$PAHKAT_SERVER" --channel "$PAHKAT_CHANNEL"
+              exec pahkat --dir /data install "$PAHKAT_PACKAGE" --channel "$PAHKAT_CHANNEL" --yes
+          env:
+            - name: PAHKAT_SERVER
+              value: {{ .Values.pahkat.server | quote }}
+            - name: PAHKAT_PACKAGE
+              value: {{ include "divvun-worker-proofing.package" . | quote }}
+            - name: PAHKAT_CHANNEL
+              value: {{ include "divvun-worker-proofing.channel" . | quote }}
+          volumeMounts:
+            - name: proofing
+              mountPath: /data
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -40,30 +71,23 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "4000"
-            {{- if .Values.grammar.defaultLanguage }}
             - name: DEFAULT_LANGUAGE
-              value: {{ .Values.grammar.defaultLanguage | quote }}
-            {{- end }}
+              value: {{ .Values.proofing.defaultLanguage | default .Values.proofing.tag | quote }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           args:
-            - "/data/{{ .Values.grammar.bundleFilename }}"
+            - "/data/root/share/divvun/proofing/{{ .Values.proofing.tag }}.drb"
           volumeMounts:
-            - name: grammar-data
+            - name: proofing
               mountPath: /data
               readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
-        {{- if .Values.persistence.enabled }}
-        - name: grammar-data
-          persistentVolumeClaim:
-            claimName: {{ .Values.persistence.existingClaim }}
-        {{- else }}
-        - name: grammar-data
-          emptyDir: {}
-        {{- end }}
+        - name: proofing
+          emptyDir:
+            sizeLimit: {{ .Values.storage.sizeLimit }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
