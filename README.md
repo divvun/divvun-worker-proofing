@@ -30,12 +30,16 @@ divvun-worker-proofing path/to/se.drb
   error tags a client can ignore.
 - `POST /speller`: the speller, as divvun-worker-speller answered at `/`: a
   body of `{"text": "..."}` gives `{"text", "results": [{"word", "is_correct",
-  "suggestions": [{"value", "weight"}]}]}`, a result for each word. A word is
-  misspelt where the bundle's pipeline reports a `typo` or `spelling-error`
-  over it; a suggestion's weight is its rank in the pipeline's order, lowest
+  "suggestions": [{"value", "weight"}]}]}`, a result for each word. It runs
+  the bundle's pipeline named `speller`, its spelling stages without the
+  grammar checker's, and a word is misspelt where that reports an error over
+  it; a suggestion's weight is its rank in the pipeline's order, lowest
   first. `GET /speller` is a test page.
 - `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs
-  one pass through the pipeline, for a startup probe.
+  one pass through each pipeline, for a startup probe.
+
+`/grammar` runs the bundle's default pipeline. The worker refuses to start
+with a bundle that has no `speller` pipeline.
 
 ## Configuration
 

@@ -268,6 +268,15 @@ async fn run_pipeline(
 
 const PAGE: &str = include_str!("../index.html");
 
+/// The pipeline of the proofing bundle that `/speller` runs: its spelling
+/// stages without its grammar checker's, so that a word is checked at the
+/// cost of spelling it alone. `/grammar` runs the bundle's default pipeline.
+const SPELLER_PIPELINE: &str = "speller";
+
+/// The bundle loaded with its speller pipeline.
+#[derive(Clone)]
+struct Speller(Arc<Bundle>);
+
 #[derive(Debug, Clone)]
 struct Language(Option<String>);
 
@@ -294,13 +303,13 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 
 #[handler]
 async fn speller_post(
-    Data(bundle): Data<&Arc<Bundle>>,
+    Data(speller): Data<&Speller>,
     Json(body): Json<speller::SpellerInput>,
 ) -> impl IntoResponse {
     let misspellings = if speller::has_words(&body.text) {
         let input = speller::PipelineInput::new(&body.text);
         let config = serde_json::json!({ "encoding": "utf-8" });
-        let errors = match run_pipeline(bundle, config, &input.text).await {
+        let errors = match run_pipeline(&speller.0, config, &input.text).await {
             Ok((_, errors)) => errors,
             Err(status) => return status.into_response(),
         };
@@ -343,14 +352,18 @@ async fn speller_post(
 /// than it ever detected. A pipeline that can wedge should be fixed there.
 #[handler]
 async fn health_check(req: &Request) -> impl IntoResponse {
-    if req.data::<Arc<Bundle>>().is_none() || req.data::<Language>().is_none() {
+    if req.data::<Arc<Bundle>>().is_none()
+        || req.data::<Speller>().is_none()
+        || req.data::<Language>().is_none()
+    {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
     StatusCode::OK.into_response()
 }
 
-/// Deep health check: runs one real pass through the grammar pipeline.
+/// Deep health check: runs one real pass through the grammar pipeline, and
+/// one through the speller pipeline.
 ///
 /// Intended for a Kubernetes `startupProbe`, which runs only until its first
 /// success and then never runs again. That costs one pass per pod lifetime
@@ -374,6 +387,15 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
     let Some(lang) = req.data::<Language>() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+
+    let Some(speller) = req.data::<Speller>() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let config = serde_json::json!({ "encoding": "utf-8" });
+    if let Err(status) = run_pipeline(&speller.0, config, "health check").await {
+        return status.into_response();
+    }
 
     let body = ProcessInput {
         text: "health check".to_string(),
@@ -465,6 +487,19 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .context("Failed to load proofing bundle - ensure the .drb file is valid")?,
     );
 
+    let pipelines = bundle.list_pipelines();
+    if !pipelines.contains(&SPELLER_PIPELINE) {
+        anyhow::bail!(
+            "The proofing bundle has no {SPELLER_PIPELINE} pipeline for /speller, only {}",
+            pipelines.join(", ")
+        );
+    }
+    let speller = Speller(Arc::new(
+        Bundle::from_bundle_named(&path, SPELLER_PIPELINE)
+            .await
+            .with_context(|| format!("Failed to load the {SPELLER_PIPELINE} pipeline"))?,
+    ));
+
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let watcher_path = path.clone();
@@ -494,6 +529,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     let app = routes()
         .data(bundle)
+        .data(speller)
         .data(Language(cli.language))
         .with(Cors::default());
 

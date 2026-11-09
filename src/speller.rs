@@ -1,6 +1,5 @@
 //! The speller API of divvun-worker-speller, answered from the proofing
-//! bundle's pipeline as MacDivvun spellchecks from a `.drb`: the pipeline's
-//! spelling errors are the misspellings, and every other error is grammar.
+//! bundle's speller pipeline: its spelling errors are the misspellings.
 
 use std::collections::HashSet;
 
@@ -31,20 +30,15 @@ pub struct SpellerSuggestion {
     pub weight: f32,
 }
 
-/// An error in the pipeline's output, run with the `utf-8` encoding so that
-/// `start` and `end` are byte offsets into the text it checked.
+/// An error in the speller pipeline's output, run with the `utf-8` encoding
+/// so that `start` and `end` are byte offsets into the text it checked.
 #[derive(Deserialize, Debug, Clone)]
 pub struct PipelineError {
     pub form: String,
-    pub error_id: String,
     pub start: usize,
     pub end: usize,
     #[serde(default)]
     pub suggestions: Vec<String>,
-}
-
-pub fn is_spelling_error(error_id: &str) -> bool {
-    matches!(error_id, "typo" | "spelling-error")
 }
 
 /// Whether `text` has a word for the speller to check, so that text without
@@ -83,20 +77,19 @@ pub struct Misspelling {
     pub suggestions: Vec<String>,
 }
 
-/// The spelling errors among `errors`, the pipeline's errors over `input`.
+/// The misspellings `errors` mark, the speller pipeline's errors over
+/// `input`, every one of which is a misspelling.
 ///
 /// An error whose form is not the text at its offsets is left out, so that
 /// a pipeline that changes the text in another way marks no wrong word.
 pub fn misspellings(input: &PipelineInput, errors: Vec<PipelineError>) -> Vec<Misspelling> {
     errors
         .into_iter()
-        .filter(|e| is_spelling_error(&e.error_id))
         .filter(|e| {
             let found = input.text.get(e.start..e.end) == Some(e.form.as_str());
             if !found {
                 tracing::warn!(
-                    "speller: {} {:?} is not at {}..{} of the checked text",
-                    e.error_id,
+                    "speller: {:?} is not at {}..{} of the checked text",
                     e.form,
                     e.start,
                     e.end
@@ -204,11 +197,10 @@ document.querySelector(".doit").addEventListener("click", () => {
 mod tests {
     use super::*;
 
-    fn error(id: &str, input: &PipelineInput, form: &str, suggestions: &[&str]) -> PipelineError {
+    fn error(input: &PipelineInput, form: &str, suggestions: &[&str]) -> PipelineError {
         let start = input.text.find(form).unwrap();
         PipelineError {
             form: form.to_string(),
-            error_id: id.to_string(),
             start,
             end: start + form.len(),
             suggestions: suggestions.iter().map(|s| s.to_string()).collect(),
@@ -232,25 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn spelling_ids_are_typo_and_spelling_error() {
-        assert!(is_spelling_error("typo"));
-        assert!(is_spelling_error("spelling-error"));
-        assert!(!is_spelling_error("msyn-agr"));
-        assert!(!is_spelling_error("real-word"));
-        assert!(!is_spelling_error("typos"));
-    }
-
-    #[test]
-    fn grammar_errors_are_not_misspellings() {
+    fn every_error_of_the_speller_pipeline_is_a_misspelling() {
         let input = PipelineInput::new("ein stórur hus vid");
         let errors = vec![
-            error("msyn-gender", &input, "ein stórur hus", &["eitt stórt hús"]),
-            error("typo", &input, "vid", &["við"]),
-            error("spelling-error", &input, "hus", &["hús"]),
+            error(&input, "vid", &["við"]),
+            error(&input, "hus", &["hús"]),
         ];
-        let found = misspellings(&input, errors);
         assert_eq!(
-            found,
+            misspellings(&input, errors),
             vec![
                 misspelling("ein stórur hus vid", "vid", &["við"]),
                 misspelling("ein stórur hus vid", "hus", &["hús"]),
@@ -267,8 +248,8 @@ mod tests {
         assert_eq!(text.len() - input.offset, input.text.len());
 
         let errors = vec![
-            error("typo", &input, "boahtan", &["boahtán"]),
-            error("typo", &input, "gilla", &["giella"]),
+            error(&input, "boahtan", &["boahtán"]),
+            error(&input, "gilla", &["giella"]),
         ];
         assert_eq!(
             misspellings(&input, errors),
@@ -282,7 +263,7 @@ mod tests {
     #[test]
     fn an_error_not_where_its_form_is_is_left_out() {
         let input = PipelineInput::new("Mun lean boahtan");
-        let mut moved = error("typo", &input, "boahtan", &["boahtán"]);
+        let mut moved = error(&input, "boahtan", &["boahtán"]);
         moved.start -= 1;
         moved.end -= 1;
         assert!(misspellings(&input, vec![moved]).is_empty());
