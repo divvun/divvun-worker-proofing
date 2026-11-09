@@ -3,17 +3,18 @@ use clap::Parser;
 use divvun_runtime::{bundle::Bundle, modules::PipelineValue, util::parse_accept_language};
 use futures_util::StreamExt;
 use poem::{
-    get, handler,
+    EndpointExt, IntoResponse, Request, Route, Server, get, handler,
     http::StatusCode,
     listener::TcpListener,
     middleware::Cors,
     post,
     web::{Data, Html, Json, Query},
-    EndpointExt, IntoResponse, Request, Route, Server,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
+
+mod speller;
 
 #[derive(serde::Deserialize)]
 struct ProcessInput {
@@ -61,10 +62,10 @@ async fn preferences_get(
     };
 
     // Add default language as fallback if not already present
-    if let Language(Some(lang)) = lang {
-        if !locales.contains(&lang) {
-            locales.push(lang.to_string());
-        }
+    if let Language(Some(lang)) = lang
+        && !locales.contains(lang)
+    {
+        locales.push(lang.to_string());
     }
 
     let Some((_, suggest)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None)
@@ -110,10 +111,10 @@ async fn process(
     };
 
     // Add default language as fallback if not already present
-    if let Language(Some(lang)) = lang {
-        if !locales.contains(lang) {
-            locales.push(lang.to_string());
-        }
+    if let Language(Some(lang)) = lang
+        && !locales.contains(lang)
+    {
+        locales.push(lang.to_string());
     }
 
     // Build configuration with locales for suggestions
@@ -124,81 +125,21 @@ async fn process(
 
     // Handle ignore list - prefer 'ignore' over deprecated 'ignore_tags'
     let ignore_list = body.ignore.as_ref().or(body.ignore_tags.as_ref());
-    if let Some(ignore_list) = ignore_list {
-        if !ignore_list.is_empty() {
-            suggest_config["ignore"] = serde_json::json!(ignore_list);
-        }
+    if let Some(ignore_list) = ignore_list
+        && !ignore_list.is_empty()
+    {
+        suggest_config["ignore"] = serde_json::json!(ignore_list);
     }
 
-    tracing::info!("process: text={:?}, encoding={}", text, if is_utf16 { "utf-16" } else { "utf-8" });
+    tracing::info!(
+        "process: text={:?}, encoding={}",
+        text,
+        if is_utf16 { "utf-16" } else { "utf-8" }
+    );
 
-    let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
-        tracing::error!("Suggest command not found in bundle");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-
-    let config = serde_json::json!({
-        id: suggest_config
-    });
-
-    tracing::debug!("process: config={config}");
-    tracing::debug!("process: creating pipeline");
-    let mut pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    tracing::debug!("process: pipeline created, forwarding input");
-    let mut stream = pipeline.forward(PipelineValue::String(text.to_string())).await;
-
-    tracing::debug!("process: awaiting stream.next()");
-    let output = match stream.next().await {
-        Some(output) => match output {
-            Ok(output) => {
-                tracing::debug!("process: got pipeline output");
-                output
-            }
-            Err(e) => {
-                tracing::error!("Failed to process text: {:?}", e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        None => {
-            tracing::error!("No output from pipeline");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    let (result_text, result_errs) = match output {
-        PipelineValue::Json(s) => match s {
-            serde_json::Value::Object(obj) => {
-                let text = obj
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(text)
-                    .to_string();
-                let errs = match obj.get("errors") {
-                    Some(serde_json::Value::Array(x)) => x.clone(),
-                    _ => {
-                        tracing::error!("Expected 'errors' array in pipeline output");
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    }
-                };
-                (text, errs)
-            }
-            _ => {
-                tracing::error!("Expected JSON object from pipeline");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        x => {
-            tracing::error!("{:?}", x);
-            tracing::error!("Unexpected output type from pipeline");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    let (result_text, result_errs) = match run_pipeline(bundle, suggest_config, text).await {
+        Ok(output) => output,
+        Err(status) => return status.into_response(),
     };
 
     tracing::debug!("Pipeline output: {:?}", result_errs);
@@ -246,6 +187,85 @@ async fn process(
     .into_response()
 }
 
+/// Runs the bundle's pipeline over `text`, with `suggest_config` as its
+/// suggest command's config, giving the text it checked and its errors.
+async fn run_pipeline(
+    bundle: &Bundle,
+    suggest_config: serde_json::Value,
+    text: &str,
+) -> Result<(String, Vec<serde_json::Value>), StatusCode> {
+    let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
+        tracing::error!("Suggest command not found in bundle");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+
+    let config = serde_json::json!({
+        id: suggest_config
+    });
+
+    tracing::debug!("pipeline: config={config}");
+    tracing::debug!("pipeline: creating");
+    let mut pipeline = match bundle.create(config).await {
+        Ok(pipeline) => pipeline,
+        Err(e) => {
+            tracing::error!("Failed to create pipeline: {:?}", e);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    tracing::debug!("pipeline: created, forwarding input");
+    let mut stream = pipeline
+        .forward(PipelineValue::String(text.to_string()))
+        .await;
+
+    tracing::debug!("pipeline: awaiting stream.next()");
+    let output = match stream.next().await {
+        Some(output) => match output {
+            Ok(output) => {
+                tracing::debug!("pipeline: got output");
+                output
+            }
+            Err(e) => {
+                tracing::error!("Failed to process text: {:?}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        },
+        None => {
+            tracing::error!("No output from pipeline");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    match output {
+        PipelineValue::Json(s) => match s {
+            serde_json::Value::Object(obj) => {
+                let text = obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(text)
+                    .to_string();
+                let errs = match obj.get("errors") {
+                    Some(serde_json::Value::Array(x)) => x.clone(),
+                    _ => {
+                        tracing::error!("Expected 'errors' array in pipeline output");
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                };
+                Ok((text, errs))
+            }
+            _ => {
+                tracing::error!("Expected JSON object from pipeline");
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        },
+        x => {
+            tracing::error!("{:?}", x);
+            tracing::error!("Unexpected output type from pipeline");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
 const PAGE: &str = include_str!("../index.html");
 
 #[derive(Debug, Clone)]
@@ -253,7 +273,7 @@ struct Language(Option<String>);
 
 #[handler]
 async fn process_get(Data(lang): Data<&Language>) -> impl IntoResponse {
-    Html(PAGE.replace("%LANG%", &lang.0.as_deref().unwrap_or("unknown"))).into_response()
+    Html(PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
 }
 
 #[handler]
@@ -265,6 +285,39 @@ async fn process_post(
     req: &Request,
 ) -> impl IntoResponse {
     process(bundle, lang, body, query, req).await
+}
+
+#[handler]
+async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
+    Html(speller::PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
+}
+
+#[handler]
+async fn speller_post(
+    Data(bundle): Data<&Arc<Bundle>>,
+    Json(body): Json<speller::SpellerInput>,
+) -> impl IntoResponse {
+    let misspellings = if speller::has_words(&body.text) {
+        let input = speller::PipelineInput::new(&body.text);
+        let config = serde_json::json!({ "encoding": "utf-8" });
+        let errors = match run_pipeline(bundle, config, &input.text).await {
+            Ok((_, errors)) => errors,
+            Err(status) => return status.into_response(),
+        };
+        let errors = errors
+            .into_iter()
+            .filter_map(|e| serde_json::from_value::<speller::PipelineError>(e).ok())
+            .collect();
+        speller::misspellings(&input, errors)
+    } else {
+        Vec::new()
+    };
+
+    Json(speller::SpellerResponse {
+        results: speller::check(&body.text, &misspellings),
+        text: body.text,
+    })
+    .into_response()
 }
 
 /// Liveness/readiness endpoint. Deliberately does NOT run the grammar pipeline.
@@ -337,14 +390,33 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
     res.status().into_response()
 }
 
+/// Both APIs, each under its own path so that one deployment serves both:
+/// `/grammar` as divvun-worker-grammar served it at `/`, and `/speller` as
+/// divvun-worker-speller did.
+fn routes() -> Route {
+    Route::new()
+        .nest(
+            "/grammar",
+            Route::new()
+                .at("/", post(process_post).get(process_get))
+                .at("/preferences", get(preferences_get)),
+        )
+        .nest(
+            "/speller",
+            Route::new().at("/", post(speller_post).get(speller_get)),
+        )
+        .at("/health", get(health_check))
+        .at("/health/deep", get(health_check_deep))
+}
+
 #[derive(Parser, Clone)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
-    /// Path to the grammar bundle file (.drb)
+    /// Path to the proofing bundle (.drb)
     #[arg(required = true)]
     bundle_path: String,
 
-    /// Default language for localizations (overrides bundle filename)
+    /// Default language for localizations
     #[arg(long, env = "DEFAULT_LANGUAGE")]
     language: Option<String>,
 
@@ -380,7 +452,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .canonicalize()
         .context("Failed to canonicalize bundle path")?;
 
-    tracing::info!("Loading grammar bundle from: {}", path.display());
+    tracing::info!("Loading proofing bundle from: {}", path.display());
 
     let initial_mtime = std::fs::metadata(&path)
         .context("Failed to read bundle file metadata")?
@@ -390,7 +462,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let bundle = Arc::new(
         Bundle::from_bundle(&path)
             .await
-            .context("Failed to load grammar bundle - ensure the .drb file is valid")?,
+            .context("Failed to load proofing bundle - ensure the .drb file is valid")?,
     );
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -420,11 +492,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     });
 
-    let app = Route::new()
-        .at("/", post(process_post).get(process_get))
-        .at("/preferences", get(preferences_get))
-        .at("/health", get(health_check))
-        .at("/health/deep", get(health_check_deep))
+    let app = routes()
         .data(bundle)
         .data(Language(cli.language))
         .with(Cors::default());
@@ -440,4 +508,64 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem::test::TestClient;
+
+    fn client() -> TestClient<impl poem::Endpoint> {
+        TestClient::new(routes().data(Language(Some("se".to_string()))))
+    }
+
+    #[tokio::test]
+    async fn each_api_serves_its_page_with_or_without_a_trailing_slash() {
+        let client = client();
+        for (path, title) in [
+            ("/grammar", "Divvun Grammar"),
+            ("/grammar/", "Divvun Grammar"),
+            ("/speller", "Divvun Speller"),
+            ("/speller/", "Divvun Speller"),
+        ] {
+            let response = client.get(path).send().await;
+            response.assert_status_is_ok();
+            let body = response.0.into_body().into_string().await.unwrap();
+            assert!(body.contains(title), "{path} is not the {title} page");
+            assert!(
+                body.contains("Language: se"),
+                "{path} does not name the language"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_root_answers_neither_api() {
+        let client = client();
+        client
+            .get("/")
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        client
+            .post("/")
+            .body_json(&serde_json::json!({"text": "vid"}))
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        client
+            .get("/preferences")
+            .send()
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn health_fails_without_a_bundle() {
+        client()
+            .get("/health")
+            .send()
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
