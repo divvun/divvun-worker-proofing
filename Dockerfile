@@ -46,6 +46,7 @@ FROM rust:trixie AS pahkat
 RUN apt-get update && apt-get install -y \
     b3sum \
     minisign \
+    openssl \
     && rm -rf /var/lib/apt/lists/*
 
 RUN cargo install box-cli --git https://github.com/bbqsrc/box \
