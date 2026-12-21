@@ -821,6 +821,8 @@ dependencies = [
  "clap",
  "divvun-runtime",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "poem",
  "serde",
  "serde_json",

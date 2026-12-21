@@ -1,19 +1,21 @@
 use anyhow::Context;
 use clap::Parser;
-use divvun_runtime::{bundle::Bundle, modules::PipelineValue, util::parse_accept_language};
-use futures_util::StreamExt;
+use divvun_runtime::util::parse_accept_language;
+use pipeline::Pipeline;
 use poem::{
-    EndpointExt, IntoResponse, Request, Route, Server, get, handler,
+    EndpointExt, IntoResponse, Request, Route, get, handler,
     http::StatusCode,
-    listener::TcpListener,
     middleware::Cors,
     post,
     web::{Data, Html, Json, Query},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
+mod pipeline;
+mod serve;
 mod speller;
 
 #[derive(serde::Deserialize)]
@@ -47,7 +49,7 @@ struct ProcessQuery {
 
 #[handler]
 async fn preferences_get(
-    Data(bundle): Data<&Arc<Bundle>>,
+    Data(grammar): Data<&Grammar>,
     Data(lang): Data<&Language>,
     req: &Request,
 ) -> impl IntoResponse {
@@ -68,7 +70,8 @@ async fn preferences_get(
         locales.push(lang.to_string());
     }
 
-    let Some((_, suggest)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None)
+    let Some((_, suggest)) =
+        (grammar.0.bundle).command::<divvun_runtime::modules::divvun::Suggest>(None)
     else {
         tracing::error!("Suggest command not found in bundle");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -84,7 +87,7 @@ async fn preferences_get(
 }
 
 async fn process(
-    Data(bundle): Data<&Arc<Bundle>>,
+    Data(grammar): Data<&Grammar>,
     Data(lang): Data<&Language>,
     Json(body): Json<ProcessInput>,
     Query(query): Query<ProcessQuery>,
@@ -137,7 +140,9 @@ async fn process(
         if is_utf16 { "utf-16" } else { "utf-8" }
     );
 
-    let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
+    let Some((id, _)) =
+        (grammar.0.bundle).command::<divvun_runtime::modules::divvun::Suggest>(None)
+    else {
         tracing::error!("Suggest command not found in bundle");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -146,7 +151,7 @@ async fn process(
         id: suggest_config
     });
 
-    let output = match run_pipeline(bundle, config, text).await {
+    let output = match grammar.0.run(config, text.to_string()).await {
         Ok(output) => output,
         Err(status) => return status.into_response(),
     };
@@ -206,59 +211,17 @@ async fn process(
     .into_response()
 }
 
-/// Runs the bundle's pipeline over `text`, giving the JSON it answers with.
-/// `config` holds each command's configuration under the command's id.
-async fn run_pipeline(
-    bundle: &Bundle,
-    config: serde_json::Value,
-    text: &str,
-) -> Result<serde_json::Value, StatusCode> {
-    tracing::debug!("pipeline: config={config}");
-    tracing::debug!("pipeline: creating");
-    let pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-
-    tracing::debug!("pipeline: created, forwarding input");
-    let mut stream = pipeline
-        .forward(PipelineValue::String(text.to_string()))
-        .await;
-
-    tracing::debug!("pipeline: awaiting stream.next()");
-    match stream.next().await {
-        Some(Ok(PipelineValue::Json(output))) => {
-            tracing::debug!("pipeline: got output");
-            Ok(output)
-        }
-        Some(Ok(x)) => {
-            tracing::error!("{:?}", x);
-            tracing::error!("Unexpected output type from pipeline");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        Some(Err(e)) => {
-            tracing::error!("Failed to process text: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        None => {
-            tracing::error!("No output from pipeline");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
 const PAGE: &str = include_str!("../index.html");
 
 /// The pipeline of the proofing bundle that `/speller` runs. `/grammar` runs
 /// the bundle's default pipeline.
 const SPELLER_PIPELINE: &str = "speller";
 
-/// The bundle loaded with its speller pipeline.
 #[derive(Clone)]
-struct Speller(Arc<Bundle>);
+struct Grammar(Arc<Pipeline>);
+
+#[derive(Clone)]
+struct Speller(Arc<Pipeline>);
 
 #[derive(Debug, Clone)]
 struct Language(Option<String>);
@@ -270,13 +233,13 @@ async fn process_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 
 #[handler]
 async fn process_post(
-    bundle: Data<&Arc<Bundle>>,
+    grammar: Data<&Grammar>,
     lang: Data<&Language>,
     body: Json<ProcessInput>,
     query: Query<ProcessQuery>,
     req: &Request,
 ) -> impl IntoResponse {
-    process(bundle, lang, body, query, req).await
+    process(grammar, lang, body, query, req).await
 }
 
 #[handler]
@@ -287,7 +250,7 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 /// Checks each word of `text`, as `spell.suggest` splits it, with suggestions
 /// for the correct words too.
 async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, StatusCode> {
-    let output = run_pipeline(&speller.0, json!({}), text).await?;
+    let output = speller.0.run(json!({}), text.to_string()).await?;
     serde_json::from_value(output).map_err(|e| {
         tracing::error!(
             "The {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}"
@@ -334,7 +297,7 @@ async fn speller_post(
 /// than it ever detected. A pipeline that can wedge should be fixed there.
 #[handler]
 async fn health_check(req: &Request) -> impl IntoResponse {
-    if req.data::<Arc<Bundle>>().is_none()
+    if req.data::<Grammar>().is_none()
         || req.data::<Speller>().is_none()
         || req.data::<Language>().is_none()
     {
@@ -362,7 +325,7 @@ async fn health_check(req: &Request) -> impl IntoResponse {
 /// caused workers to SIGKILL each other under load in the first place.
 #[handler]
 async fn health_check_deep(req: &Request) -> impl IntoResponse {
-    let Some(bundle) = req.data::<Arc<Bundle>>() else {
+    let Some(grammar) = req.data::<Grammar>() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
@@ -386,7 +349,7 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
 
     let query = ProcessQuery { encoding: None };
 
-    let res = process(Data(bundle), Data(lang), Json(body), Query(query), req)
+    let res = process(Data(grammar), Data(lang), Json(body), Query(query), req)
         .await
         .into_response();
 
@@ -430,6 +393,10 @@ struct Cli {
     /// Port to run the server on
     #[arg(long, env = "PORT", default_value_t = 4000)]
     port: u16,
+
+    /// How many suggestion searches each of /grammar and /speller runs at once
+    #[arg(long, env = "MAX_SEARCHES", default_value = "4")]
+    max_searches: NonZeroUsize,
 }
 
 #[tokio::main]
@@ -462,18 +429,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .modified()
         .context("Failed to get modification time")?;
 
-    let speller = Speller(Arc::new(
-        Bundle::from_bundle_named(&path, SPELLER_PIPELINE)
-            .await
-            .with_context(|| {
-                format!("Failed to load the proofing bundle's {SPELLER_PIPELINE} pipeline")
-            })?,
-    ));
-    let bundle = Arc::new(
-        Bundle::from_bundle(&path)
-            .await
-            .context("Failed to load the proofing bundle's default pipeline")?,
-    );
+    let searches = cli.max_searches.get();
+    let speller = Pipeline::load(&path, Some(SPELLER_PIPELINE), searches)
+        .await
+        .with_context(|| {
+            format!("Failed to load the proofing bundle's {SPELLER_PIPELINE} pipeline")
+        })?;
+    let grammar = Pipeline::load(&path, None, searches)
+        .await
+        .context("Failed to load the proofing bundle's default pipeline")?;
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -503,20 +467,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     });
 
     let app = routes()
-        .data(bundle)
-        .data(speller)
+        .data(Grammar(Arc::new(grammar)))
+        .data(Speller(Arc::new(speller)))
         .data(Language(cli.language))
         .with(Cors::default());
 
-    Server::new(TcpListener::bind((cli.host, cli.port)))
-        .run_with_graceful_shutdown(
-            app,
-            async move {
-                let _ = shutdown_rx.wait_for(|&v| v).await;
-            },
-            Some(Duration::from_secs(30)),
-        )
-        .await?;
+    let listener = TcpListener::bind((cli.host.as_str(), cli.port))
+        .await
+        .with_context(|| format!("Failed to listen on {}:{}", cli.host, cli.port))?;
+    let changed = async move {
+        let _ = shutdown_rx.wait_for(|&v| v).await;
+    };
+    serve::serve(listener, app, changed, Duration::from_secs(30)).await?;
 
     Ok(())
 }
@@ -524,6 +486,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use divvun_runtime::bundle::Bundle;
     use poem::test::TestClient;
 
     fn client() -> TestClient<impl poem::Endpoint> {
@@ -664,7 +627,7 @@ mod tests {
             json!({ "version": 1, "default": "speller", "pipelines": { "speller": pipeline } });
         std::fs::write(dir.path().join("pipeline.json"), bundle.to_string()).unwrap();
         let bundle = Bundle::from_path_named(dir.path(), SPELLER_PIPELINE).await;
-        Speller(Arc::new(bundle.unwrap()))
+        Speller(Arc::new(Pipeline::new(bundle.unwrap(), 1).unwrap()))
     }
 
     #[tokio::test(flavor = "multi_thread")]

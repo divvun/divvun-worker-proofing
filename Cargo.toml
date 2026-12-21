@@ -8,6 +8,8 @@ anyhow = "1.0.86"
 clap = { version = "4.4.18", features = ["derive", "env"] }
 divvun-runtime = { git = "https://github.com/divvun/divvun-runtime", default-features = false, features = ["fs", "mod-divvun", "mod-cg3", "mod-hfst"] }
 futures-util = "0.3.31"
+hyper = { version = "1", features = ["server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "tokio"] }
 poem = "3.0.1"
 serde = "1.0.203"
 serde_json = "1.0.117"
