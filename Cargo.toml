@@ -6,8 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.86"
 clap = { version = "4.4.18", features = ["derive", "env"] }
-divvun-fst = { git = "https://github.com/divvun/divvunspell" }
-divvun-runtime = { git = "https://github.com/divvun/divvun-runtime", default-features = false, features = ["mod-divvun", "mod-cg3", "mod-hfst"] }
+divvun-runtime = { git = "https://github.com/divvun/divvun-runtime", default-features = false, features = ["fs", "mod-divvun", "mod-cg3", "mod-hfst"] }
 futures-util = "0.3.31"
 poem = "3.0.1"
 serde = "1.0.203"
@@ -18,3 +17,4 @@ tracing-subscriber = "0.3.18"
 
 [dev-dependencies]
 poem = { version = "3.0.1", features = ["test"] }
+tempfile = "3"

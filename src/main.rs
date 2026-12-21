@@ -137,10 +137,29 @@ async fn process(
         if is_utf16 { "utf-16" } else { "utf-8" }
     );
 
-    let (result_text, result_errs) = match run_pipeline(bundle, suggest_config, text).await {
+    let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
+        tracing::error!("Suggest command not found in bundle");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let config = serde_json::json!({
+        id: suggest_config
+    });
+
+    let output = match run_pipeline(bundle, config, text).await {
         Ok(output) => output,
         Err(status) => return status.into_response(),
     };
+
+    let Some(result_errs) = output.get("errors").and_then(|x| x.as_array()) else {
+        tracing::error!("Expected 'errors' array in pipeline output");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let result_text = output
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or(text)
+        .to_string();
 
     tracing::debug!("Pipeline output: {:?}", result_errs);
 
@@ -187,25 +206,16 @@ async fn process(
     .into_response()
 }
 
-/// Runs the bundle's pipeline over `text`, with `suggest_config` as its
-/// suggest command's config, giving the text it checked and its errors.
+/// Runs the bundle's pipeline over `text`, giving the JSON it answers with.
+/// `config` holds each command's configuration under the command's id.
 async fn run_pipeline(
     bundle: &Bundle,
-    suggest_config: serde_json::Value,
+    config: serde_json::Value,
     text: &str,
-) -> Result<(String, Vec<serde_json::Value>), StatusCode> {
-    let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
-        tracing::error!("Suggest command not found in bundle");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-
-    let config = serde_json::json!({
-        id: suggest_config
-    });
-
+) -> Result<serde_json::Value, StatusCode> {
     tracing::debug!("pipeline: config={config}");
     tracing::debug!("pipeline: creating");
-    let mut pipeline = match bundle.create(config).await {
+    let pipeline = match bundle.create(config).await {
         Ok(pipeline) => pipeline,
         Err(e) => {
             tracing::error!("Failed to create pipeline: {:?}", e);
@@ -219,48 +229,22 @@ async fn run_pipeline(
         .await;
 
     tracing::debug!("pipeline: awaiting stream.next()");
-    let output = match stream.next().await {
-        Some(output) => match output {
-            Ok(output) => {
-                tracing::debug!("pipeline: got output");
-                output
-            }
-            Err(e) => {
-                tracing::error!("Failed to process text: {:?}", e);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        },
-        None => {
-            tracing::error!("No output from pipeline");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    match stream.next().await {
+        Some(Ok(PipelineValue::Json(output))) => {
+            tracing::debug!("pipeline: got output");
+            Ok(output)
         }
-    };
-
-    match output {
-        PipelineValue::Json(s) => match s {
-            serde_json::Value::Object(obj) => {
-                let text = obj
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(text)
-                    .to_string();
-                let errs = match obj.get("errors") {
-                    Some(serde_json::Value::Array(x)) => x.clone(),
-                    _ => {
-                        tracing::error!("Expected 'errors' array in pipeline output");
-                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                    }
-                };
-                Ok((text, errs))
-            }
-            _ => {
-                tracing::error!("Expected JSON object from pipeline");
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
-            }
-        },
-        x => {
+        Some(Ok(x)) => {
             tracing::error!("{:?}", x);
             tracing::error!("Unexpected output type from pipeline");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Some(Err(e)) => {
+            tracing::error!("Failed to process text: {:?}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        None => {
+            tracing::error!("No output from pipeline");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
@@ -268,9 +252,8 @@ async fn run_pipeline(
 
 const PAGE: &str = include_str!("../index.html");
 
-/// The pipeline of the proofing bundle that `/speller` runs: its spelling
-/// stages without its grammar checker's, so that a word is checked at the
-/// cost of spelling it alone. `/grammar` runs the bundle's default pipeline.
+/// The pipeline of the proofing bundle that `/speller` runs. `/grammar` runs
+/// the bundle's default pipeline.
 const SPELLER_PIPELINE: &str = "speller";
 
 /// The bundle loaded with its speller pipeline.
@@ -301,32 +284,31 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
     Html(speller::PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
 }
 
+/// Checks each word of `text`, as `spell.suggest` splits it, with suggestions
+/// for the correct words too.
+async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, StatusCode> {
+    let output = run_pipeline(&speller.0, json!({}), text).await?;
+    serde_json::from_value(output).map_err(|e| {
+        tracing::error!(
+            "The {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}"
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
 #[handler]
 async fn speller_post(
     Data(speller): Data<&Speller>,
     Json(body): Json<speller::SpellerInput>,
 ) -> impl IntoResponse {
-    let misspellings = if speller::has_words(&body.text) {
-        let input = speller::PipelineInput::new(&body.text);
-        let config = serde_json::json!({ "encoding": "utf-8" });
-        let errors = match run_pipeline(&speller.0, config, &input.text).await {
-            Ok((_, errors)) => errors,
-            Err(status) => return status.into_response(),
-        };
-        let errors = errors
-            .into_iter()
-            .filter_map(|e| serde_json::from_value::<speller::PipelineError>(e).ok())
-            .collect();
-        speller::misspellings(&input, errors)
-    } else {
-        Vec::new()
-    };
-
-    Json(speller::SpellerResponse {
-        results: speller::check(&body.text, &misspellings),
-        text: body.text,
-    })
-    .into_response()
+    match spell(speller, &body.text).await {
+        Ok(results) => Json(speller::SpellerResponse {
+            text: body.text,
+            results,
+        })
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
 }
 
 /// Liveness/readiness endpoint. Deliberately does NOT run the grammar pipeline.
@@ -392,8 +374,7 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let config = serde_json::json!({ "encoding": "utf-8" });
-    if let Err(status) = run_pipeline(&speller.0, config, "health check").await {
+    if let Err(status) = spell(speller, "health check").await {
         return status.into_response();
     }
 
@@ -481,24 +462,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .modified()
         .context("Failed to get modification time")?;
 
-    let bundle = Arc::new(
-        Bundle::from_bundle(&path)
-            .await
-            .context("Failed to load proofing bundle - ensure the .drb file is valid")?,
-    );
-
-    let pipelines = bundle.list_pipelines();
-    if !pipelines.contains(&SPELLER_PIPELINE) {
-        anyhow::bail!(
-            "The proofing bundle has no {SPELLER_PIPELINE} pipeline for /speller, only {}",
-            pipelines.join(", ")
-        );
-    }
     let speller = Speller(Arc::new(
         Bundle::from_bundle_named(&path, SPELLER_PIPELINE)
             .await
-            .with_context(|| format!("Failed to load the {SPELLER_PIPELINE} pipeline"))?,
+            .with_context(|| {
+                format!("Failed to load the proofing bundle's {SPELLER_PIPELINE} pipeline")
+            })?,
     ));
+    let bundle = Arc::new(
+        Bundle::from_bundle(&path)
+            .await
+            .context("Failed to load the proofing bundle's default pipeline")?,
+    );
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -594,6 +569,130 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    /// An arc of a transducer: its input and output symbol, the state it goes
+    /// to, and its weight.
+    type Edge = (u16, u16, u32, f32);
+
+    const ALPHABET: [&str; 5] = ["@_EPSILON_SYMBOL_@", "c", "a", "t", "k"];
+
+    /// Writes a THFST transducer over `ALPHABET` into the directory `dir`: for
+    /// each state, whether it is final, and its arcs, which must have arcs on
+    /// one input symbol next to each other.
+    fn write_thfst(dir: &Path, states: &[(bool, &[Edge])]) {
+        const TRANSITION_TABLE: u32 = 0x8000_0000;
+        let width = ALPHABET.len() as u32 + 1;
+        let (mut index, mut transitions, mut arcs_before) = (Vec::new(), Vec::new(), 0);
+        let mut entry = |symbol: u16, target: u32| {
+            index.extend(symbol.to_le_bytes());
+            index.extend(0u16.to_le_bytes());
+            index.extend(target.to_le_bytes());
+        };
+        for (is_final, arcs) in states {
+            entry(0xFFFF, if *is_final { 0 } else { u32::MAX });
+            for symbol in 0..ALPHABET.len() as u16 {
+                match arcs.iter().position(|arc| arc.0 == symbol) {
+                    Some(at) => entry(symbol, TRANSITION_TABLE + arcs_before + at as u32),
+                    None => entry(0xFFFF, u32::MAX),
+                }
+            }
+            for (input, output, target, weight) in *arcs {
+                transitions.extend(input.to_le_bytes());
+                transitions.extend(output.to_le_bytes());
+                transitions.extend((target * width).to_le_bytes());
+                transitions.extend(weight.to_le_bytes());
+            }
+            arcs_before += arcs.len() as u32;
+        }
+        let alphabet = json!({
+            "key_table": ALPHABET,
+            "initial_symbol_count": ALPHABET.len(),
+            "flag_state_size": 0,
+            "length": ALPHABET.len(),
+            "string_to_symbol": { "c": 1, "a": 2, "t": 3, "k": 4 },
+            "operations": {},
+            "identity_symbol": null,
+            "unknown_symbol": null,
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("alphabet"), alphabet.to_string()).unwrap();
+        std::fs::write(dir.join("index"), index).unwrap();
+        std::fs::write(dir.join("transition"), transitions).unwrap();
+    }
+
+    /// A speller that knows the one word `cat`, and may write a `k` as a `c` at
+    /// a weight of 5.1, to which divvun-fst adds 10 for a change to the first
+    /// letter.
+    async fn speller_of_cat() -> Speller {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        write_thfst(
+            &assets.join("lexicon"),
+            &[
+                (false, &[(1, 1, 1, 0.0)]),
+                (false, &[(2, 2, 2, 0.0)]),
+                (false, &[(3, 3, 3, 0.0)]),
+                (true, &[]),
+            ],
+        );
+        let errors: [Edge; 5] = [
+            (1, 1, 0, 0.0),
+            (2, 2, 0, 0.0),
+            (3, 3, 0, 0.0),
+            (4, 4, 0, 0.0),
+            (4, 1, 0, 5.1),
+        ];
+        write_thfst(&assets.join("errors"), &[(true, &errors)]);
+        let pipeline = json!({
+            "entry": { "value_type": "string" },
+            "output": { "ref": "speller" },
+            "commands": {
+                "speller": {
+                    "module": "spell",
+                    "command": "suggest",
+                    "args": {
+                        "lexicon_path": { "type": "path", "value": "lexicon" },
+                        "mutator_path": { "type": "path", "value": "errors" },
+                    },
+                    "input": { "ref": "#/entry" },
+                    "returns": "json",
+                },
+            },
+        });
+        let bundle =
+            json!({ "version": 1, "default": "speller", "pipelines": { "speller": pipeline } });
+        std::fs::write(dir.path().join("pipeline.json"), bundle.to_string()).unwrap();
+        let bundle = Bundle::from_path_named(dir.path(), SPELLER_PIPELINE).await;
+        Speller(Arc::new(bundle.unwrap()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_speller_answers_each_word_as_divvun_worker_speller_did() {
+        let client = TestClient::new(routes().data(speller_of_cat().await));
+        for (text, results) in [
+            (
+                "kat, cat\r\n\\ 12\u{1F600}",
+                concat!(
+                    r#"{"word":"kat","is_correct":false,"suggestions":[{"value":"cat","weight":15.1}]},"#,
+                    r#"{"word":"cat","is_correct":true,"suggestions":[{"value":"cat","weight":0.0}]},"#,
+                    r#"{"word":"12","is_correct":true,"suggestions":[]}"#,
+                ),
+            ),
+            (" .\n", ""),
+            ("", ""),
+        ] {
+            let response = client
+                .post("/speller")
+                .body_json(&json!({ "text": text }))
+                .send()
+                .await;
+            response.assert_status_is_ok();
+            let text = serde_json::to_string(text).unwrap();
+            response
+                .assert_text(format!(r#"{{"text":{text},"results":[{results}]}}"#))
+                .await;
+        }
     }
 
     #[tokio::test]
