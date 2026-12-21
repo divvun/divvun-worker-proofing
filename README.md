@@ -39,10 +39,15 @@ pipeline, or whose grammars or models its divvun-runtime cannot read.
 - `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs one
   pass through each pipeline, for a startup probe.
 
-Neither API limits the size of a text. Searching for suggestions takes far
-longer than checking a word, so a long text keeps a core busy for a long time.
-While `MAX_SEARCHES` of them run, other requests to that API wait. A request to
-`/speller` stops at its next word when its client leaves.
+Searching for suggestions takes far longer than checking a word: about a tenth
+of a second for most, and seconds for a few. So, for each API:
+
+- `MAX_SEARCHES` searches run at once, and other requests wait.
+- A body over `MAX_BODY_BYTES` is answered with 413.
+- A request to `/speller` that takes over `REQUEST_TIME_LIMIT`, the wait
+  included, is answered with 504. It stops at its next word, as it does when its
+  client leaves. `/grammar` has no such limit, since its pipeline goes through a
+  whole text once it has begun.
 
 ## Configuration
 
@@ -56,6 +61,12 @@ to `localhost:4000`.
 `MAX_SEARCHES` is how many suggestion searches each of `/grammar` and `/speller`
 runs at once, 4 by default. A search takes up to about 300 MB while it runs, so
 this bounds the worker's memory.
+
+`REQUEST_TIME_LIMIT` is how many seconds a request to `/speller` may take, 60 by
+default.
+
+`MAX_BODY_BYTES` is how many bytes a request's body may have, 1048576 by
+default, which is also where the ingress stops them.
 
 `RUST_LOG` sets the log level.
 

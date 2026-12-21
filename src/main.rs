@@ -11,7 +11,12 @@ use poem::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::net::TcpListener;
 
 mod pipeline;
@@ -226,6 +231,10 @@ struct Speller(Arc<Pipeline>);
 #[derive(Debug, Clone)]
 struct Language(Option<String>);
 
+/// How long a request to `/speller` may take, waiting for its turn included.
+#[derive(Clone, Copy)]
+struct TimeLimit(Duration);
+
 #[handler]
 async fn process_get(Data(lang): Data<&Language>) -> impl IntoResponse {
     Html(PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
@@ -262,15 +271,28 @@ async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResu
 #[handler]
 async fn speller_post(
     Data(speller): Data<&Speller>,
+    Data(limit): Data<&TimeLimit>,
     Json(body): Json<speller::SpellerInput>,
 ) -> impl IntoResponse {
-    match spell(speller, &body.text).await {
-        Ok(results) => Json(speller::SpellerResponse {
+    match tokio::time::timeout(limit.0, spell(speller, &body.text)).await {
+        Ok(Ok(results)) => Json(speller::SpellerResponse {
             text: body.text,
             results,
         })
         .into_response(),
-        Err(status) => status.into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => {
+            let bytes = body.text.len();
+            tracing::warn!(
+                "speller: gave up on {bytes} bytes of text after {:?}",
+                limit.0
+            );
+            let message = format!(
+                "the text was not checked within {:?}: send it in shorter parts",
+                limit.0
+            );
+            (StatusCode::GATEWAY_TIMEOUT, message).into_response()
+        }
     }
 }
 
@@ -375,6 +397,13 @@ fn routes() -> Route {
         .at("/health/deep", get(health_check_deep))
 }
 
+/// Reads the request's body, which may have at most `max` bytes.
+async fn limit_body(mut request: Request, max: usize) -> poem::Result<Request> {
+    let body = request.take_body().into_bytes_limit(max).await?;
+    request.set_body(body);
+    Ok(request)
+}
+
 #[derive(Parser, Clone)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
@@ -397,6 +426,14 @@ struct Cli {
     /// How many suggestion searches each of /grammar and /speller runs at once
     #[arg(long, env = "MAX_SEARCHES", default_value = "4")]
     max_searches: NonZeroUsize,
+
+    /// Seconds a request to /speller may take before it is answered with 504
+    #[arg(long, env = "REQUEST_TIME_LIMIT", default_value = "60")]
+    request_time_limit: NonZeroU64,
+
+    /// Bytes a request's body may have before it is answered with 413
+    #[arg(long, env = "MAX_BODY_BYTES", default_value = "1048576")]
+    max_body_bytes: usize,
 }
 
 #[tokio::main]
@@ -470,6 +507,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .data(Grammar(Arc::new(grammar)))
         .data(Speller(Arc::new(speller)))
         .data(Language(cli.language))
+        .data(TimeLimit(Duration::from_secs(cli.request_time_limit.get())))
+        .before(move |request| limit_body(request, cli.max_body_bytes))
         .with(Cors::default());
 
     let listener = TcpListener::bind((cli.host.as_str(), cli.port))
@@ -632,7 +671,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_speller_answers_each_word_as_divvun_worker_speller_did() {
-        let client = TestClient::new(routes().data(speller_of_cat().await));
+        let app = (routes().data(speller_of_cat().await)).data(TimeLimit(Duration::from_secs(60)));
+        let client = TestClient::new(app);
         for (text, results) in [
             (
                 "kat, cat\r\n\\ 12\u{1F600}",
@@ -655,6 +695,35 @@ mod tests {
             response
                 .assert_text(format!(r#"{{"text":{text},"results":[{results}]}}"#))
                 .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_over_the_time_limit_is_a_gateway_timeout() {
+        let app = (routes().data(speller_of_cat().await)).data(TimeLimit(Duration::ZERO));
+        let response = TestClient::new(app)
+            .post("/speller")
+            .body_json(&json!({ "text": "kat ".repeat(1000) }))
+            .send()
+            .await;
+        response.assert_status(StatusCode::GATEWAY_TIMEOUT);
+        response
+            .assert_text("the text was not checked within 0ns: send it in shorter parts")
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_body_over_the_limit_is_too_large() {
+        let app = (routes().data(speller_of_cat().await))
+            .data(TimeLimit(Duration::from_secs(60)))
+            .before(|request| limit_body(request, r#"{"text":"cat"}"#.len()));
+        let client = TestClient::new(app);
+        for (text, status) in [
+            ("cat", StatusCode::OK),
+            ("cats", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let request = client.post("/speller").body_json(&json!({ "text": text }));
+            request.send().await.assert_status(status);
         }
     }
 
