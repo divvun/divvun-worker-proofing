@@ -32,6 +32,19 @@ pub struct SpellerSuggestion {
     pub weight: f32,
 }
 
+/// How many suggestions a word gets, as divvun-worker-speller gave it. A
+/// bundle's own configuration may have the search find more.
+const SUGGESTIONS: usize = 10;
+
+/// The words in `output`, `spell.suggest`'s, each with its best suggestions.
+pub fn results(output: serde_json::Value) -> serde_json::Result<Vec<SpellerResult>> {
+    let mut results: Vec<SpellerResult> = serde_json::from_value(output)?;
+    for result in &mut results {
+        result.suggestions.truncate(SUGGESTIONS);
+    }
+    Ok(results)
+}
+
 pub const PAGE: &str = r#"
 <!doctype html>
 <html>
@@ -98,7 +111,7 @@ mod tests {
         ]);
         let response = SpellerResponse {
             text: "vid 12".to_string(),
-            results: serde_json::from_value(output).unwrap(),
+            results: results(output).unwrap(),
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
@@ -109,5 +122,24 @@ mod tests {
                 r#"{"word":"12","is_correct":true,"suggestions":[]}]}"#,
             )
         );
+    }
+
+    #[test]
+    fn a_word_gets_the_ten_best_suggestions() {
+        let suggestions: Vec<_> = (0..12)
+            .map(|n| serde_json::json!({ "value": format!("s{n}"), "weight": n }))
+            .collect();
+        let output = serde_json::json!([
+            { "index": 0, "word": "a", "is_correct": true, "suggestions": suggestions },
+            { "index": 2, "word": "b", "is_correct": false, "suggestions": suggestions[..3] },
+        ]);
+        let values: Vec<Vec<String>> = (results(output).unwrap().into_iter())
+            .map(|r| r.suggestions.into_iter().map(|s| s.value).collect())
+            .collect();
+        assert_eq!(
+            values[0],
+            (0..10).map(|n| format!("s{n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(values[1], ["s0", "s1", "s2"]);
     }
 }

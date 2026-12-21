@@ -251,7 +251,7 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 /// for the correct words too.
 async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, StatusCode> {
     let output = speller.0.run(json!({}), text.to_string()).await?;
-    serde_json::from_value(output).map_err(|e| {
+    speller::results(output).map_err(|e| {
         tracing::error!(
             "The {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}"
         );

@@ -34,8 +34,8 @@ pipeline, or whose grammars or models its divvun-runtime cannot read.
 - `POST /speller`: the speller, as divvun-worker-speller answered at `/`. A body
   of `{"text": "..."}` gives `{"text", "results": [{"word", "is_correct",
   "suggestions": [{"value", "weight"}]}]}`: a result for each word, correct
-  words with suggestions too, best first, a lower weight being better. `GET
-  /speller` is a test page.
+  words with suggestions too, the ten best, best first, a lower weight being
+  better. `GET /speller` is a test page.
 - `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs one
   pass through each pipeline, for a startup probe.
 
