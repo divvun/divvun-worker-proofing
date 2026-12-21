@@ -2,5 +2,5 @@ apiVersion: v2
 name: divvun-worker-proofing
 description: A Helm chart for divvun-worker-proofing, serving the grammar and speller APIs from a language's proofing bundle
 type: application
-version: 0.2.0
+version: 0.3.0
 appVersion: "0.3.0"

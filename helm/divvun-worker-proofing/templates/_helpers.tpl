@@ -49,6 +49,21 @@ Selector labels
 app.kubernetes.io/name: {{ include "divvun-worker-proofing.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+The image of both containers.
+*/}}
+{{- define "divvun-worker-proofing.image" -}}
+{{- with .Values.image.digest }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .) }}
+{{- fail (printf "image.digest must be sha256: and 64 hex digits, not %q" .) }}
+{{- end }}
+{{- $.Values.image.repository }}@{{ . }}
+{{- else }}
+{{- .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end }}
+{{- end }}
+
 {{/*
 The Pahkat package of the proofing bundle the worker serves.
 */}}

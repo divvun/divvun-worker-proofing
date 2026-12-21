@@ -15,6 +15,11 @@ image:
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: "latest"
+  # sha256:... of the image to run. The tag is ignored when it is set.
+  digest: ""
+
+# Secrets that can pull the image: [{name: ghcr-secret}]
+imagePullSecrets: []
 
 nameOverride: ""
 fullnameOverride: ""
@@ -35,6 +40,14 @@ proofing:
 pahkat:
   server: https://pahkat-3.giellalt.org/
 
+# The pod's securityContext.
+podSecurityContext: {}
+
+# The securityContext of both the init container and the worker. The image runs
+# as uid 1000 and needs no capability, so a restricted namespace's policy can
+# be met here.
+securityContext: {}
+
 service:
   type: ClusterIP
   port: 80
@@ -54,20 +67,23 @@ ingress:
   #    hosts:
   #      - proofing.example.local
 
-# The emptyDir at /data the init container installs the bundle into. While it
-# installs, the volume holds the downloaded box and the unpacked bundle, and
-# se's .drb alone is about 1.4 GB.
+# The emptyDir at /data the init container installs the bundle into. A first
+# start holds the downloaded box and the unpacked bundle, each about the
+# bundle's size, and an init container that runs again in the same pod, as after
+# a node's reboot, may also hold the bundle it replaces: so three times the
+# bundle's size. se's is about 530 MB; mhr's, the largest, is 1.1 GB and needs
+# 4Gi.
 storage:
-  sizeLimit: 3Gi
+  sizeLimit: 2Gi
 
 # Both the init container and the worker take these. The volume counts toward
 # the pod's ephemeral storage, so the request leaves room for the bundle and
 # the limit for the containers' own writes and logs besides.
 resources:
   requests:
-    ephemeral-storage: 3Gi
+    ephemeral-storage: 2Gi
   limits:
-    ephemeral-storage: 4Gi
+    ephemeral-storage: 3Gi
 
 livenessProbe:
   httpGet:
