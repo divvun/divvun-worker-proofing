@@ -1,21 +1,20 @@
 # divvun-worker-proofing
 
 Serves a language's grammar checker and speller from its proofing bundle, the
-`<tag>.drb` of the Pahkat package `main/proofing-<tag>`.
+`<tag>.drb` of the Pahkat package `main/proofing-<tag>`. It replaces
+divvun-worker-grammar, which this repository was, and divvun-worker-speller.
 
 ## Building
 
-This must be built using `just` due to complex linking requirements.
-
 ```
-just build-macos
-# or
-just build-linux
+cargo build --release
+# or, the image, for linux/amd64
+just build-docker
 ```
 
-The image (`just build-docker`) is built for linux/amd64. Besides the worker it
-carries the `pahkat` CLI, the newest `main/pahkat` on the dev channel when the
-image is built, checked as CI checks it: see `docker/fetch-pahkat.sh`.
+Besides the worker, the image carries the `pahkat` CLI, the newest
+`main/pahkat` on the dev channel when the image is built, checked as CI checks
+it: see `docker/fetch-pahkat.sh`.
 
 ## Usage
 
@@ -23,23 +22,27 @@ image is built, checked as CI checks it: see `docker/fetch-pahkat.sh`.
 divvun-worker-proofing path/to/se.drb
 ```
 
+`/grammar` runs the bundle's default pipeline and `/speller` the one named
+`speller`. The worker refuses to start with a bundle that has no `speller`
+pipeline, or whose grammars or models its divvun-runtime cannot read.
+
 ## API
 
 - `POST /grammar`: the grammar checker, as divvun-worker-grammar answered at
   `/`. `GET /grammar` is a test page, and `GET /grammar/preferences` lists the
   error tags a client can ignore.
-- `POST /speller`: the speller, as divvun-worker-speller answered at `/`: a
-  body of `{"text": "..."}` gives `{"text", "results": [{"word", "is_correct",
-  "suggestions": [{"value", "weight"}]}]}`, a result for each word. It runs
-  the bundle's pipeline named `speller`, its spelling stages without the
-  grammar checker's, and a word is misspelt where that reports an error over
-  it; a suggestion's weight is its rank in the pipeline's order, lowest
-  first. `GET /speller` is a test page.
-- `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs
-  one pass through each pipeline, for a startup probe.
+- `POST /speller`: the speller, as divvun-worker-speller answered at `/`. A body
+  of `{"text": "..."}` gives `{"text", "results": [{"word", "is_correct",
+  "suggestions": [{"value", "weight"}]}]}`: a result for each word, correct
+  words with suggestions too, best first, a lower weight being better. `GET
+  /speller` is a test page.
+- `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs one
+  pass through each pipeline, for a startup probe.
 
-`/grammar` runs the bundle's default pipeline. The worker refuses to start
-with a bundle that has no `speller` pipeline.
+Neither API limits the size of a text. Searching for suggestions takes far
+longer than checking a word, so a long text keeps a core busy for a long time.
+While `MAX_SEARCHES` of them run, other requests to that API wait. A request to
+`/speller` stops at its next word when its client leaves.
 
 ## Configuration
 
@@ -49,6 +52,12 @@ Environment variables:
 to `localhost:4000`.
 
 `DEFAULT_LANGUAGE` is the language localizations fall back to.
+
+`MAX_SEARCHES` is how many suggestion searches each of `/grammar` and `/speller`
+runs at once, 4 by default. A search takes up to about 300 MB while it runs, so
+this bounds the worker's memory.
+
+`RUST_LOG` sets the log level.
 
 ## Kubernetes
 
@@ -63,3 +72,31 @@ channel offers another release.
 An ingress serving `/grammar/<lang>` and `/speller/<lang>` from one
 deployment rewrites the prefix to `/grammar` or `/speller` rather than
 stripping it.
+
+k8s-config deploys the chart through `charts/proofing-language`, which pins the
+image by digest and the chart by commit.
+
+## Release notes
+
+### 0.3.0
+
+divvun-worker-grammar becomes divvun-worker-proofing: the crate, its binary, the
+image `ghcr.io/divvun/divvun-worker-proofing` and the chart
+`helm/divvun-worker-proofing`.
+
+**Do not merge this to `main` while CI builds `main` for the live grammar
+workers.** Every push to `main` rolls them all to the image it builds, and this
+one would break them:
+
+- The grammar API is at `/grammar` and `/grammar/preferences`, no longer at `/`
+  and `/preferences`.
+- It does not start with their bundles, which have no `speller` pipeline, and
+  whose `.bin` grammars older versions of cg3-rs compiled.
+
+So these come first: k8s-config pins the grammar workers to an image already
+built and their chart to a commit, both of divvun-worker-grammar, and
+divvun-actions stops deploying this repository to them and deploys
+divvun-worker-proofing instead.
+
+Bundles must hold what this version reads: a pipeline named `speller` that runs
+`spell.suggest`, and grammars compiled by cg3-rs 40d846d or newer.
