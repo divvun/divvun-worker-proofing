@@ -5,7 +5,7 @@ metadata:
   labels:
     {{- include "divvun-worker-proofing.labels" . | nindent 4 }}
   annotations:
-    pahkat.divvun.no/package: {{ include "divvun-worker-proofing.package" . | quote }}
+    pahkat.divvun.no/package: "main/{{ include "divvun-worker-proofing.package" . }}"
     pahkat.divvun.no/channel: {{ include "divvun-worker-proofing.channel" . | quote }}
     configmap.reloader.stakater.com/reload: {{ include "divvun-worker-proofing.configmap" . | quote }}
 spec:
@@ -54,7 +54,7 @@ spec:
             - name: PAHKAT_SERVER
               value: {{ .Values.pahkat.server | quote }}
             - name: PAHKAT_PACKAGE
-              value: {{ include "divvun-worker-proofing.package" . | quote }}
+              value: "main/{{ include "divvun-worker-proofing.package" . }}"
             - name: PAHKAT_CHANNEL
               value: {{ include "divvun-worker-proofing.channel" . | quote }}
           volumeMounts:
@@ -88,12 +88,12 @@ spec:
             - name: PORT
               value: "4000"
             - name: DEFAULT_LANGUAGE
-              value: {{ .Values.proofing.defaultLanguage | default .Values.proofing.tag | quote }}
+              value: {{ .Values.proofing.defaultLanguage | default (include "divvun-worker-proofing.tag" .) | quote }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           args:
-            - "/data/root/share/divvun/proofing/{{ .Values.proofing.tag }}.drb"
+            - "/data/root/share/divvun/proofing/{{ include "divvun-worker-proofing.tag" . }}.drb"
           volumeMounts:
             - name: proofing
               mountPath: /data

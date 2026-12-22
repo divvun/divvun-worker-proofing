@@ -24,12 +24,14 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# The proofing bundle the worker serves, the Pahkat package
-# main/proofing-<tag>. The init container installs the newest release on the
-# channel, and pahkat-k8s and Reloader restart the worker when the channel
-# offers another.
+# The proofing bundle the worker serves. The init container installs the newest
+# release of its package on the channel, and pahkat-k8s and Reloader restart the
+# worker when the channel offers another.
 proofing:
-  # The language tag the bundle is named for, such as se for lang-sme.
+  # The package, without its repository main: proofing- and the language
+  # repository's name after lang-, such as proofing-sme for lang-sme. Required.
+  package: ""
+  # The language tag the package's bundle is named for, such as se for se.drb.
   # Required.
   tag: ""
   # stable, testing or dev.

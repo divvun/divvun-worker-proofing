@@ -65,10 +65,22 @@ The image of both containers.
 {{- end }}
 
 {{/*
-The Pahkat package of the proofing bundle the worker serves.
+The Pahkat package of the proofing bundle the worker serves, without the
+server's one repository, main, which every package is in.
 */}}
 {{- define "divvun-worker-proofing.package" -}}
-main/proofing-{{ required "proofing.tag is required" .Values.proofing.tag }}
+{{- $package := required "proofing.package is required, such as proofing-sme" .Values.proofing.package }}
+{{- if contains "/" $package }}
+{{- fail (printf "proofing.package is the package's name without main/, not %q" $package) }}
+{{- end }}
+{{- $package }}
+{{- end }}
+
+{{/*
+The language tag the bundle's file is named for.
+*/}}
+{{- define "divvun-worker-proofing.tag" -}}
+{{- required "proofing.tag is required, such as se" .Values.proofing.tag }}
 {{- end }}
 
 {{/*
@@ -88,5 +100,5 @@ which Reloader watches to restart the worker when the channel offers another
 release.
 */}}
 {{- define "divvun-worker-proofing.configmap" -}}
-pahkat.main.proofing-{{ .Values.proofing.tag }}.{{ include "divvun-worker-proofing.channel" . }}
+pahkat.main.{{ include "divvun-worker-proofing.package" . }}.{{ include "divvun-worker-proofing.channel" . }}
 {{- end }}

@@ -1,8 +1,10 @@
 # divvun-worker-proofing
 
 Serves a language's grammar checker and speller from its proofing bundle, the
-`<tag>.drb` of the Pahkat package `main/proofing-<tag>`. It replaces
-divvun-worker-grammar, which this repository was, and divvun-worker-speller.
+`<tag>.drb` in its Pahkat package. The package is named for the language's
+repository and the file for its language tag: lang-sme's `main/proofing-sme`
+holds `se.drb`. The worker replaces divvun-worker-grammar, which this repository
+was, and divvun-worker-speller.
 
 ## Building
 
@@ -73,12 +75,20 @@ default, which is also where the ingress stops them.
 ## Kubernetes
 
 The chart in `helm/divvun-worker-proofing` runs one worker per language and
-channel (`proofing.tag`, `proofing.channel`). An init container from the same
-image installs `main/proofing-<tag>` with `pahkat` into an `emptyDir` at
-`/data`, and the worker reads `/data/root/share/divvun/proofing/<tag>.drb`.
-The Deployment's `pahkat.divvun.no/*` annotations ask pahkat-k8s for the
-package's ConfigMap, which Reloader watches to restart the worker when the
-channel offers another release.
+channel. Three values name what it serves:
+
+- `proofing.package`: the Pahkat package, less its repository, such as
+  `proofing-sme`.
+- `proofing.tag`: the language tag its bundle is named for, such as `se`. It is
+  also `DEFAULT_LANGUAGE`, unless `proofing.defaultLanguage` is set.
+- `proofing.channel`: `stable`, the default, `testing` or `dev`.
+
+An init container from the same image installs `main/<package>` with `pahkat`
+into an `emptyDir` at `/data`, and the worker reads
+`/data/root/share/divvun/proofing/<tag>.drb`. The Deployment's
+`pahkat.divvun.no/*` annotations ask pahkat-k8s for the package's ConfigMap,
+`pahkat.main.<package>.<channel>`, which Reloader watches to restart the worker
+when the channel offers another release.
 
 An ingress serving `/grammar/<lang>` and `/speller/<lang>` from one
 deployment rewrites the prefix to `/grammar` or `/speller` rather than
