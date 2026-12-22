@@ -99,7 +99,7 @@ fn place(error: &Value, part: &str, places: &[(usize, usize)]) -> Option<(usize,
     let (there, form) = (part.get(start..end)?, error["form"].as_str()?);
     // Letters are matched to letters, but one full stop may be taken for
     // another.
-    (there == form || form.contains(char::is_alphabetic)).then_some((start, end))
+    (there == form || form.contains(is_letter)).then_some((start, end))
 }
 
 /// For each byte of `checked`, the runtime's copy of `part`, where the
@@ -108,22 +108,39 @@ fn place(error: &Value, part: &str, places: &[(usize, usize)]) -> Option<(usize,
 /// The copy is not exact. It lacks what the tokenizer does not know at either
 /// end of the text, words too, and within it some characters that are not
 /// letters, such as the number of a Kven `8.`. A carriage return comes back as
-/// `r`, a backslash as several, and some letters with a combining mark as one
-/// character. `None` when it differs in any other way.
+/// `r`, a backslash as several, some letters with a combining mark as one
+/// character, and a no-break space in a number as a space. `None` when it
+/// differs in any other way.
 fn align(part: &str, checked: &str) -> Option<Vec<(usize, usize)>> {
     let own: Vec<(usize, char)> = part.char_indices().collect();
     let copy: Vec<char> = checked.chars().collect();
+    // Looking ahead places what follows a lost number, but goes wrong in a long
+    // row of full stops with something lost in it. Taking each character where
+    // it first comes finds every copy.
+    align_by(LOOK_AHEAD, part, checked.len(), &own, &copy)
+        .or_else(|| align_by(1, part, checked.len(), &own, &copy))
+}
+
+/// [`align`], looking up to `look_ahead` characters ahead.
+fn align_by(
+    look_ahead: usize,
+    part: &str,
+    checked_len: usize,
+    own: &[(usize, char)],
+    copy: &[char],
+) -> Option<Vec<(usize, usize)>> {
     // Bounds the work on a text that repeats itself.
     let mut steps = 100 * (own.len() + 1);
     let mut places = Vec::new();
     let mut first = None;
     for from in 0..own.len() {
-        if !align_from(&own[from..], part.len(), &copy, &mut places, &mut steps) {
+        let own = &own[from..];
+        if !align_from(look_ahead, own, part.len(), copy, &mut places, &mut steps) {
             continue;
         }
         // A word is known to the tokenizer wherever it stands by itself, so the
         // copy starts at the first place where it does not break one up.
-        let (start, end) = (places[0].0, places[checked.len()].1);
+        let (start, end) = (places[0].0, places[checked_len].1);
         let before = part[..start].chars().next_back();
         let after = part[end..].chars().next();
         if [before, after].iter().flatten().all(|c| c.is_whitespace()) {
@@ -138,6 +155,7 @@ fn align(part: &str, checked: &str) -> Option<Vec<(usize, usize)>> {
 /// rest of a text of `len` bytes, less what is not a letter there. Says whether
 /// it does.
 fn align_from(
+    look_ahead: usize,
     own: &[(usize, char)],
     len: usize,
     copy: &[char],
@@ -148,8 +166,7 @@ fn align_from(
     let offset = |at: usize| own.get(at).map_or(len, |(offset, _)| *offset);
     let (mut at, mut end) = (0, offset(0));
     for (i, &c) in copy.iter().enumerate() {
-        let after_backslash = at > 0 && own[at - 1].1 == '\\';
-        let start = if c == '\\' && after_backslash && own.get(at).is_none_or(|o| o.1 != c) {
+        let start = if doubled(own, at, c) {
             offset(at)
         } else {
             let mut best = (0, at);
@@ -158,11 +175,11 @@ fn align_from(
                     return false;
                 }
                 *steps -= 1;
-                let agree = agreement(&own[next..], &copy[i..]);
+                let agree = agreement(look_ahead, &own[next..], &copy[i..]);
                 if agree > best.0 {
                     best = (agree, next);
                 }
-                if agree == LOOK_AHEAD || own[next].1.is_alphabetic() {
+                if agree == look_ahead || is_letter(own[next].1) {
                     break;
                 }
             }
@@ -181,21 +198,36 @@ fn align_from(
 
 const LOOK_AHEAD: usize = 8;
 
+/// Whether the runtime always gives `c` back within a text. It loses combining
+/// marks of any script, many of which Rust counts as alphabetic, so only the
+/// letters of the scripts the languages here are written in will do: Latin and,
+/// around it, Greek and Cyrillic.
+fn is_letter(c: char) -> bool {
+    let known = matches!(c, 'A'..='\u{2ff}' | '\u{370}'..='\u{52f}' | '\u{1e00}'..='\u{1fff}');
+    known && c.is_alphabetic()
+}
+
 /// How many characters of `copy` are the same as those of `own` from their start
-/// on, up to [`LOOK_AHEAD`]. The end of the copy is like the end of a word.
-fn agreement(own: &[(usize, char)], copy: &[char]) -> usize {
+/// on, up to `most`. The end of the copy is like the end of a word.
+fn agreement(most: usize, own: &[(usize, char)], copy: &[char]) -> usize {
     let mut at = 0;
-    for n in 0..LOOK_AHEAD {
+    for n in 0..most {
         let Some(&c) = copy.get(n) else {
             let word_ends = own.get(at).is_none_or(|(_, own)| own.is_whitespace());
             return n + usize::from(word_ends);
         };
         match taken(&own[at..], c) {
+            0 if doubled(own, at, c) => {}
             0 => return n,
             taken => at += taken,
         }
     }
-    LOOK_AHEAD
+    most
+}
+
+/// Whether `c` is one more of the backslash just before `own[at]`.
+fn doubled(own: &[(usize, char)], at: usize, c: char) -> bool {
+    c == '\\' && at > 0 && own[at - 1].1 == c && own.get(at).is_none_or(|own| own.1 != c)
 }
 
 /// How many characters at the start of `own` the runtime writes as `c`, none if
@@ -204,6 +236,7 @@ fn agreement(own: &[(usize, char)], copy: &[char]) -> usize {
 fn taken(own: &[(usize, char)], c: char) -> usize {
     match own {
         [(_, own), ..] if *own == c || (*own, c) == ('\r', 'r') => 1,
+        [(_, own), ..] if own.is_whitespace() && c.is_whitespace() => 1,
         [(_, own), (_, '\u{300}'..='\u{36f}'), ..]
             if own.is_alphabetic() && c.is_alphabetic() && !c.is_ascii() =>
         {
@@ -333,6 +366,9 @@ mod tests {
             ("a\u{308}\u{301} Seiddmie\u{2b9}rr : vid 75", ": vid 75", 21),
             ("vi vid", "vid", 3),
             ("Joensen\u{301} vid", "Joense\u{144} vid", 10),
+            ("10\u{a0}000 vid", "10 000 vid", 8),
+            ("vid .........\u{308}..", "vid ...........", 0),
+            ("ja\u{20ac}\\ \\\\vid", "\\\\ \\\\\\\\vid", 9),
             // Not the first, which the tokenizer would not have left off if it
             // were a word by itself.
             ("vid\u{20ac} vid", "vid", 7),
