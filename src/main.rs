@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
 
+mod long_words;
+
 #[derive(serde::Deserialize)]
 struct ProcessInput {
     text: String,
@@ -137,68 +139,22 @@ async fn process(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let config = serde_json::json!({
-        id: suggest_config
-    });
-
-    tracing::debug!("process: config={config}");
-    tracing::debug!("process: creating pipeline");
-    let mut pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let checked = match long_words::parts(text) {
+        None => run_pipeline(bundle, json!({ id: suggest_config }), text).await,
+        Some(parts) => {
+            suggest_config["encoding"] = "utf-8".into();
+            let config = json!({ id: suggest_config });
+            long_words::check_parts(text, parts, is_utf16, |part| {
+                let config = config.clone();
+                async move { run_pipeline(bundle, config, &part).await }
+            })
+            .await
+            .map(|errs| (text.to_string(), errs))
         }
     };
-
-    tracing::debug!("process: pipeline created, forwarding input");
-    let mut stream = pipeline.forward(PipelineValue::String(text.to_string())).await;
-
-    tracing::debug!("process: awaiting stream.next()");
-    let output = match stream.next().await {
-        Some(output) => match output {
-            Ok(output) => {
-                tracing::debug!("process: got pipeline output");
-                output
-            }
-            Err(e) => {
-                tracing::error!("Failed to process text: {:?}", e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        None => {
-            tracing::error!("No output from pipeline");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    let (result_text, result_errs) = match output {
-        PipelineValue::Json(s) => match s {
-            serde_json::Value::Object(obj) => {
-                let text = obj
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(text)
-                    .to_string();
-                let errs = match obj.get("errors") {
-                    Some(serde_json::Value::Array(x)) => x.clone(),
-                    _ => {
-                        tracing::error!("Expected 'errors' array in pipeline output");
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    }
-                };
-                (text, errs)
-            }
-            _ => {
-                tracing::error!("Expected JSON object from pipeline");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        x => {
-            tracing::error!("{:?}", x);
-            tracing::error!("Unexpected output type from pipeline");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    let (result_text, result_errs) = match checked {
+        Ok(checked) => checked,
+        Err(status) => return status.into_response(),
     };
 
     tracing::debug!("Pipeline output: {:?}", result_errs);
@@ -244,6 +200,73 @@ async fn process(
         errs: result,
     })
     .into_response()
+}
+
+/// Runs the bundle's pipeline over `text`: the text it checked, and its errors.
+async fn run_pipeline(
+    bundle: &Bundle,
+    config: serde_json::Value,
+    text: &str,
+) -> Result<(String, Vec<serde_json::Value>), StatusCode> {
+    tracing::debug!("process: config={config}");
+    tracing::debug!("process: creating pipeline");
+    let mut pipeline = match bundle.create(config).await {
+        Ok(pipeline) => pipeline,
+        Err(e) => {
+            tracing::error!("Failed to create pipeline: {:?}", e);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    tracing::debug!("process: pipeline created, forwarding input");
+    let mut stream = pipeline.forward(PipelineValue::String(text.to_string())).await;
+
+    tracing::debug!("process: awaiting stream.next()");
+    let output = match stream.next().await {
+        Some(output) => match output {
+            Ok(output) => {
+                tracing::debug!("process: got pipeline output");
+                output
+            }
+            Err(e) => {
+                tracing::error!("Failed to process text: {:?}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        },
+        None => {
+            tracing::error!("No output from pipeline");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    match output {
+        PipelineValue::Json(s) => match s {
+            serde_json::Value::Object(obj) => {
+                let text = obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(text)
+                    .to_string();
+                let errs = match obj.get("errors") {
+                    Some(serde_json::Value::Array(x)) => x.clone(),
+                    _ => {
+                        tracing::error!("Expected 'errors' array in pipeline output");
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                };
+                Ok((text, errs))
+            }
+            _ => {
+                tracing::error!("Expected JSON object from pipeline");
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        },
+        x => {
+            tracing::error!("{:?}", x);
+            tracing::error!("Unexpected output type from pipeline");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 }
 
 const PAGE: &str = include_str!("../index.html");

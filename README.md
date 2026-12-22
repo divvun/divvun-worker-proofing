@@ -16,6 +16,9 @@ just build-linux
 divvun-worker-grammar path/to/some.drb
 ```
 
+A run of more than 250 characters without whitespace, such as encoded data, is
+no word. It stays in the text that is answered, but is not checked.
+
 ## Configuration
 
 Environment variables:
