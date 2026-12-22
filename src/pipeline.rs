@@ -10,12 +10,12 @@ use tokio::{runtime::Runtime, task::JoinSet};
 /// A pipeline of the bundle, and the threads it runs on.
 ///
 /// A search for suggestions can take seconds, and hundreds of megabytes that
-/// its thread needs until it ends. `spell.suggest` searches on the blocking
-/// threads of the tokio runtime it runs in, and `divvun.cgspell` on the async
-/// ones, so a runtime with a set number of each bounds how many searches run
-/// at once, even while one whose client has left finishes its last word. What
-/// is over that waits its turn. The threads are the pipeline's own, so nothing
-/// it does holds up `/health` or the other API.
+/// its thread needs until it ends. `spell.suggest` and `divvun.cgspell` search
+/// on the blocking threads of the tokio runtime they run in, so a runtime with
+/// a set number of those bounds how many searches run at once, even while one
+/// whose client has left finishes its last word. What is over that waits its
+/// turn. The threads are the pipeline's own, so nothing it does holds up
+/// `/health` or the other API.
 pub struct Pipeline {
     pub bundle: Bundle,
     runtime: Option<Runtime>,
@@ -48,8 +48,9 @@ impl Pipeline {
     /// Runs the pipeline over `text`, giving the JSON it answers with.
     /// `config` holds each command's configuration under the command's id.
     ///
-    /// Dropping the future cancels the run: `spell.suggest` then starts no
-    /// other word, though `divvun.cgspell` first goes through its whole text.
+    /// Dropping the future cancels the run: it ends once the tokenizer has done
+    /// the line it is on, the grammar the sentences it has read, or a search
+    /// its word.
     pub async fn run(
         self: &Arc<Self>,
         config: serde_json::Value,

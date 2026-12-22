@@ -762,13 +762,14 @@ dependencies = [
 [[package]]
 name = "divvun-runtime"
 version = "0.4.0"
-source = "git+https://github.com/divvun/divvun-runtime#b9fb25581a44174dd7ac240600bfb3848c26c555"
+source = "git+https://github.com/divvun/divvun-runtime#8902d31b5c1494556bcc8abb9218798b15e1dafc"
 dependencies = [
  "async-stream",
  "async-trait",
  "box-format",
  "cg3",
  "divvun-fst",
+ "divvun-runtime-build-info",
  "divvun-runtime-macros",
  "facet",
  "fluent",
@@ -790,22 +791,28 @@ dependencies = [
  "serde",
  "serde_json",
  "slab",
- "syntax-highlight",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "unic-langid",
- "vergen-gitcl",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
 ]
 
 [[package]]
+name = "divvun-runtime-build-info"
+version = "0.0.0"
+source = "git+https://github.com/divvun/divvun-runtime#8902d31b5c1494556bcc8abb9218798b15e1dafc"
+dependencies = [
+ "vergen-gitcl",
+]
+
+[[package]]
 name = "divvun-runtime-macros"
 version = "0.4.0"
-source = "git+https://github.com/divvun/divvun-runtime#b9fb25581a44174dd7ac240600bfb3848c26c555"
+source = "git+https://github.com/divvun/divvun-runtime#8902d31b5c1494556bcc8abb9218798b15e1dafc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1349,9 +1356,10 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "hfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#efd3e891980ef5812ec9fa4e201d35d6ba9c4f1a"
+source = "git+https://github.com/divvun/hfst-rs#270061d13b48ae73c11ec76a1e71bc50c28d03d7"
 dependencies = [
  "ariadne 0.5.1",
+ "bytes",
  "glob",
  "hfst-openfst",
  "icu",
@@ -1374,7 +1382,7 @@ dependencies = [
 [[package]]
 name = "hfst-openfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#efd3e891980ef5812ec9fa4e201d35d6ba9c4f1a"
+source = "git+https://github.com/divvun/hfst-rs#270061d13b48ae73c11ec76a1e71bc50c28d03d7"
 dependencies = [
  "anyhow",
  "rustfst",
@@ -3097,11 +3105,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "syntax-highlight"
-version = "0.1.0"
-source = "git+https://github.com/divvun/divvun-runtime#b9fb25581a44174dd7ac240600bfb3848c26c555"
 
 [[package]]
 name = "tempfile"
