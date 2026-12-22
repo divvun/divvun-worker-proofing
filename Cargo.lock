@@ -825,11 +825,13 @@ name = "divvun-worker-proofing"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "divvun-runtime",
  "futures-util",
  "hyper",
  "hyper-util",
+ "inventory",
  "poem",
  "serde",
  "serde_json",

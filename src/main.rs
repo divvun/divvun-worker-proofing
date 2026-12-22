@@ -77,8 +77,8 @@ async fn preferences_get(
         locales.push(lang.to_string());
     }
 
-    let Some((_, suggest)) =
-        (grammar.0.bundle).command::<divvun_runtime::modules::divvun::Suggest>(None)
+    let bundle = grammar.0.bundle().await;
+    let Some((_, suggest)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None)
     else {
         tracing::error!("Suggest command not found in bundle");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -206,7 +206,8 @@ async fn check_grammar(
     config: serde_json::Value,
     text: &str,
 ) -> Result<(String, Vec<serde_json::Value>), String> {
-    let (id, _) = (grammar.0.bundle)
+    let bundle = grammar.0.bundle().await;
+    let (id, _) = bundle
         .command::<divvun_runtime::modules::divvun::Suggest>(None)
         .ok_or("the bundle has no divvun.suggest command")?;
     let output = grammar
@@ -342,10 +343,15 @@ async fn speller_post(
 /// This intentionally cannot detect a wedged pipeline. Running a full pass 6
 /// times a minute to catch that is a bad trade — it caused far more downtime
 /// than it ever detected. A pipeline that can wedge should be fixed there.
+///
+/// It does fail once every run of a pipeline does, because a thread of its own
+/// has ended and loading it again did not help. No text can bring that about,
+/// only a bundle that no longer loads or works, so a restart is worth a try.
 #[handler]
 async fn health_check(req: &Request) -> impl IntoResponse {
-    if req.data::<Grammar>().is_none()
-        || req.data::<Speller>().is_none()
+    let works = |pipeline: Option<&Arc<Pipeline>>| pipeline.is_some_and(|p| !p.is_broken());
+    if !works(req.data::<Grammar>().map(|g| &g.0))
+        || !works(req.data::<Speller>().map(|s| &s.0))
         || req.data::<Language>().is_none()
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -388,7 +394,7 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let text = "health check";
+    let text = pipeline::CHECK;
     if let Err((status, _)) = checked("/speller", text, *limit, spell(speller, text)).await {
         return status.into_response();
     }
@@ -556,7 +562,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use divvun_runtime::bundle::Bundle;
+    use async_trait::async_trait;
+    use divvun_runtime::{
+        bundle::Bundle,
+        modules::{CommandDef, CommandRunner, Error, PipelineValue, PipelineValues, Ty},
+        util::worker::Worker,
+    };
+    use futures_util::FutureExt;
     use poem::{Endpoint, test::TestClient};
 
     pub(crate) const LONG: TimeLimit = TimeLimit(Duration::from_secs(60));
@@ -698,8 +710,17 @@ mod tests {
         let bundle =
             json!({ "version": 1, "default": "speller", "pipelines": { "speller": pipeline } });
         std::fs::write(dir.path().join("pipeline.json"), bundle.to_string()).unwrap();
-        let bundle = Bundle::from_path_named(dir.path(), SPELLER_PIPELINE).await;
-        Speller(Arc::new(Pipeline::new(bundle.unwrap(), 1).unwrap()))
+        Speller(load(dir, 1).await)
+    }
+
+    /// The default pipeline of the bundle in `dir`, which it keeps.
+    async fn load(dir: tempfile::TempDir, searches: usize) -> Arc<Pipeline> {
+        let dir = Arc::new(dir);
+        let load = move || {
+            let dir = Arc::clone(&dir);
+            async move { Ok(Bundle::from_path(dir.path()).await?) }.boxed()
+        };
+        Arc::new(Pipeline::new(Box::new(load), searches).await.unwrap())
     }
 
     /// Writes to `path` a transducer that accepts nothing, in HFST's optimized
@@ -724,7 +745,7 @@ mod tests {
     /// A grammar checker of texts that are CG-3 streams: a grammar, which CG-3
     /// fails to run on a reading with the tag `Fail`, then `cg3.mwesplit`, and
     /// then `last`, commands that end in one named `report`.
-    async fn grammar_with(last: serde_json::Value) -> Grammar {
+    fn write_grammar(last: serde_json::Value) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");
         std::fs::create_dir(&assets).unwrap();
@@ -754,8 +775,7 @@ mod tests {
             "commands": commands,
         });
         std::fs::write(dir.path().join("pipeline.json"), pipeline.to_string()).unwrap();
-        let bundle = Bundle::from_path(dir.path()).await;
-        Grammar(Arc::new(Pipeline::new(bundle.unwrap(), 4).unwrap()))
+        dir
     }
 
     fn suggest(input: &str) -> serde_json::Value {
@@ -769,7 +789,7 @@ mod tests {
     }
 
     pub(crate) async fn grammar() -> Grammar {
-        grammar_with(json!({ "report": suggest("split") })).await
+        Grammar(load(write_grammar(json!({ "report": suggest("split") })), 4).await)
     }
 
     /// One whose `divvun.suggest` fails on every text, since it is given JSON.
@@ -781,7 +801,67 @@ mod tests {
             "input": { "ref": "split" },
             "returns": "json",
         });
-        grammar_with(json!({ "json": json, "report": suggest("json") })).await
+        let last = json!({ "json": json, "report": suggest("json") });
+        Grammar(load(write_grammar(last), 4).await)
+    }
+
+    /// `test.fragile` gives a text back, from a thread that every run shares,
+    /// like that of `hfst.tokenize` or `cg3.vislcg3`, and panics on one that
+    /// has the tag `Panic`.
+    struct Fragile(Worker<String, String>);
+
+    #[async_trait]
+    impl CommandRunner for Fragile {
+        async fn forward(
+            self: Arc<Self>,
+            input: PipelineValue,
+            _config: Arc<serde_json::Value>,
+        ) -> Result<PipelineValues, Error> {
+            let output = self.0.call(input.try_into_string()?).await;
+            let output = output.map_err(|e| Error::msg(format!("test::fragile: {e}")))?;
+            Ok(output.into())
+        }
+
+        fn name(&self) -> &'static str {
+            "test::fragile"
+        }
+    }
+
+    inventory::submit! {
+        &CommandDef {
+            name: "fragile",
+            module: "test",
+            args: &[],
+            init: |_, _| Box::pin(async {
+                let give_back = || |text: String| {
+                    assert!(!text.contains(" Panic"), "a text that makes a thread panic");
+                    text
+                };
+                let worker = Worker::spawn("test::fragile", give_back);
+                Ok(Arc::new(Fragile(worker.map_err(Error::wrap)?)) as _)
+            }),
+            returns: Ty::String,
+            kind: None,
+            schema: None,
+            config: None,
+            shape: None,
+            config_shape: None,
+        }
+    }
+
+    fn write_fragile_grammar() -> tempfile::TempDir {
+        let fragile = json!({
+            "module": "test",
+            "command": "fragile",
+            "args": {},
+            "input": { "ref": "split" },
+            "returns": "string",
+        });
+        write_grammar(json!({ "fragile": fragile, "report": suggest("fragile") }))
+    }
+
+    pub(crate) async fn fragile_grammar() -> Grammar {
+        Grammar(load(write_fragile_grammar(), 4).await)
     }
 
     /// The CG-3 stream of a text that says `word` `length` times, each with the
@@ -946,6 +1026,71 @@ mod tests {
         ] {
             let request = client.post("/speller").body_json(&json!({ "text": text }));
             request.send().await.assert_status(status);
+        }
+    }
+
+    async fn health(client: &TestClient<impl Endpoint>) -> StatusCode {
+        client.get("/health").send().await.0.status()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_that_makes_a_thread_panic_fails_alone() {
+        let client = api(fragile_grammar().await, speller_of_cat().await, LONG);
+        let (fine, panics) = (stream("guolli", "N", 1), stream("guolli", "Panic", 1));
+        let alone = post(&client, "/grammar", &fine).await;
+        assert_eq!(alone.0, StatusCode::OK);
+        for _ in 0..20 {
+            let answer = post(&client, "/grammar", &panics).await;
+            assert_eq!(answer.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(health(&client).await, StatusCode::OK);
+            assert_eq!(post(&client, "/grammar", &fine).await, alone);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_fails_once_a_pipeline_cannot_be_loaded_again() {
+        let dir = write_fragile_grammar();
+        let path = dir.path().to_path_buf();
+        let load = move || {
+            let path = path.clone();
+            async move { Ok(Bundle::from_path(path).await?) }.boxed()
+        };
+        let grammar = Pipeline::new(Box::new(load), 4).await.unwrap();
+        let client = api(Grammar(Arc::new(grammar)), speller_of_cat().await, LONG);
+        drop(dir);
+        assert_eq!(health(&client).await, StatusCode::OK);
+        let answer = post(&client, "/grammar", &stream("guolli", "Panic", 1)).await;
+        assert_eq!(answer.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(health(&client).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(post(&client, "/speller", "kat").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_thread_that_ended_has_a_pipeline_loaded_again() {
+        let speller = speller_of_cat().await;
+        for (grammar, limit, text, status) in [
+            (grammar().await, LONG, stream("guolli", "Fail", 1), 500),
+            (
+                grammar_that_fails().await,
+                LONG,
+                stream("guolli", "N", 1),
+                500,
+            ),
+            (
+                grammar().await,
+                TimeLimit(Duration::ZERO),
+                stream("guolli", "N", 1000),
+                504,
+            ),
+        ] {
+            let bundle = grammar.0.bundle().await;
+            let client = api(grammar.clone(), speller.clone(), limit);
+            assert_eq!(post(&client, "/grammar", &text).await.0, status);
+            let long = stream("guolli", "N", 10_000);
+            let dropped = post(&client, "/grammar", &long);
+            let _ = tokio::time::timeout(Duration::from_millis(5), dropped).await;
+            assert_eq!(health(&client).await, StatusCode::OK);
+            assert!(Arc::ptr_eq(&bundle, &grammar.0.bundle().await));
         }
     }
 

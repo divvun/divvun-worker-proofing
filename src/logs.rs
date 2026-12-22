@@ -75,7 +75,9 @@ mod tests {
     use super::*;
     use crate::{
         TimeLimit,
-        tests::{LONG, api, grammar, grammar_that_fails, post, speller_of_cat, stream},
+        tests::{
+            LONG, api, fragile_grammar, grammar, grammar_that_fails, post, speller_of_cat, stream,
+        },
     };
     use std::{io::Write, sync::Mutex, time::Duration};
 
@@ -123,9 +125,10 @@ mod tests {
 
         let impatient = TimeLimit(Duration::ZERO);
         let impatient = api(grammar().await, speller.clone(), impatient);
-        let failing = api(grammar_that_fails().await, speller, LONG);
+        let failing = api(grammar_that_fails().await, speller.clone(), LONG);
+        let fragile = api(fragile_grammar().await, speller, LONG);
         let (words, text) = ("vuolga ".repeat(1000), stream("vuolga", "N", 1000));
-        let fails = stream("vuolga", "Fail", 1);
+        let (fails, panics) = (stream("vuolga", "Fail", 1), stream("vuolga", "Panic", 1));
         let (late, empty) = ("was not checked within 0ns", "gave none of the text back");
         let error = "Could not convert input to string";
         for (client, api, text, reason) in [
@@ -133,6 +136,7 @@ mod tests {
             (&impatient, "/grammar", &text, late),
             (&client, "/grammar", &fails, empty),
             (&failing, "/grammar", &text, error),
+            (&fragile, "/grammar", &panics, "is no longer running"),
         ] {
             let before = quoted().len();
             assert!(post(client, api, text).await.0.is_server_error());

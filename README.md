@@ -41,6 +41,11 @@ pipeline, or whose grammars or models its divvun-runtime cannot read.
 - `GET /health`: cheap, for liveness and readiness. `GET /health/deep` runs one
   pass through each pipeline, for a startup probe.
 
+A text that makes the tokenizer or CG-3 panic is answered with 500, as may be the
+others that it is working on then. The pipeline is loaded again at once, for the
+requests that follow. Only if that does not help does `/health` fail, so that
+Kubernetes restarts the worker.
+
 Searching for suggestions takes far longer than checking a word: about a tenth
 of a second for most, and seconds for a few. So, for each API:
 
