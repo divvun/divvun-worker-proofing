@@ -7,20 +7,45 @@
 //! leaves it for the next request, which leaves its own for the one after, and
 //! so on until the worker restarts.
 //!
+//! `cgspell` and `suggest` have no such thread. A run gives up its turn while it
+//! is in those, for `cgspell` can search for suggestions for minutes on end.
+//!
 //! divvun-runtime gives each request a channel of its own from 495fed8 on,
 //! which this worker cannot have for as long as it serves bundles whose
 //! grammars that runtime refuses.
 
 use std::sync::Arc;
 
-use divvun_runtime::{bundle::Bundle, modules::PipelineValue};
+use divvun_runtime::{
+    ast::{Command, InputValue, PipelineDefinition},
+    bundle::Bundle,
+    modules::{PipelineValue, TapFn, TapOutput},
+};
 use futures_util::StreamExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
-/// Held by the one run there is. Requests take it in the order they came.
+/// Held by the one run that may be in a command with a shared thread. Runs take
+/// it in the order they ask for it.
 static TURN: Mutex<()> = Mutex::const_new(());
 
-/// Runs the bundle's pipeline over `text` once no other run is in it.
+/// What a run has of [`TURN`]: all or nothing.
+#[derive(Clone, Default)]
+struct Turn(Arc<std::sync::Mutex<Option<MutexGuard<'static, ()>>>>);
+
+impl Turn {
+    async fn take(&self) {
+        if self.0.lock().unwrap().is_none() {
+            let turn = TURN.lock().await;
+            *self.0.lock().unwrap() = Some(turn);
+        }
+    }
+
+    fn give_up(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+/// Runs the bundle's pipeline over `text`, in its turn.
 ///
 /// Dropping the future before its turn runs nothing. After that the run goes on
 /// to its end all the same, so that every answer is taken. Fails with what went
@@ -30,11 +55,13 @@ pub async fn run(
     config: serde_json::Value,
     text: String,
 ) -> Result<PipelineValue, String> {
-    let turn = TURN.lock().await;
+    let turn = Turn::default();
+    turn.take().await;
     let bundle = Arc::clone(bundle);
     let run = tokio::spawn(async move {
-        let _turn = turn;
-        run_now(&bundle, config, text).await
+        let output = run_now(&bundle, config, text, &turn).await;
+        turn.give_up();
+        output
     });
     run.await
         .unwrap_or_else(|e| Err(format!("the run ended early: {e:?}")))
@@ -44,10 +71,12 @@ async fn run_now(
     bundle: &Bundle,
     config: serde_json::Value,
     text: String,
+    turn: &Turn,
 ) -> Result<PipelineValue, String> {
     tracing::debug!("process: config={config}");
     tracing::debug!("process: creating pipeline");
-    let pipeline = bundle.create(config).await;
+    let tap = between_commands(bundle.definition(), turn.clone());
+    let pipeline = bundle.create_with_tap(config, tap).await;
     let mut pipeline = pipeline.map_err(|e| format!("could not create the pipeline: {e:?}"))?;
 
     tracing::debug!("process: pipeline created, forwarding input");
@@ -62,6 +91,54 @@ async fn run_now(
         Some(Err(e)) => Err(format!("the pipeline failed: {e:?}")),
         None => Err("the pipeline gave no output".to_string()),
     }
+}
+
+/// What the pipeline waits for each time a command is done, before the next one
+/// has its output: gives up `turn` when that has no shared thread, and otherwise
+/// takes it, if it was given up.
+fn between_commands(pipeline: &PipelineDefinition, turn: Turn) -> Arc<TapFn> {
+    let before_shared = before_shared(pipeline);
+    Arc::new(move |command, _, _| {
+        let turn = turn.clone();
+        let shared_next = before_shared.iter().any(|key| key == command);
+        Box::pin(async move {
+            match shared_next {
+                true => turn.take().await,
+                false => turn.give_up(),
+            }
+            TapOutput::Continue
+        })
+    })
+}
+
+/// The commands whose output goes to a command with a shared thread, or all of
+/// them in a pipeline that is not a chain, where two commands can run at once.
+fn before_shared(pipeline: &PipelineDefinition) -> Vec<String> {
+    let mut inputs = Vec::new();
+    for command in pipeline.commands.values() {
+        match &command.input {
+            InputValue::Single(input) => inputs.push((&input.r#ref, command)),
+            InputValue::Multiple(_) => return pipeline.commands.keys().cloned().collect(),
+        }
+    }
+    let chain =
+        (inputs.iter()).all(|(input, _)| inputs.iter().filter(|(i, _)| i == input).count() == 1);
+    if !chain {
+        return pipeline.commands.keys().cloned().collect();
+    }
+    let shared = inputs
+        .into_iter()
+        .filter(|(_, command)| !has_no_thread(command));
+    shared.map(|(input, _)| input.clone()).collect()
+}
+
+/// Whether requests can be in `command` at once. Any it does not know, it takes
+/// for one with a shared thread.
+fn has_no_thread(command: &Command) -> bool {
+    matches!(
+        (&*command.module, &*command.command),
+        ("divvun", "cgspell" | "suggest")
+    )
 }
 
 #[cfg(test)]
@@ -108,6 +185,46 @@ pub mod tests {
             Ok(PipelineValue::String(answer)) => answer,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_run_has_its_turn_wherever_a_thread_is_shared() {
+        let pipeline = |commands: &[(&str, &str, &str, &str)]| -> PipelineDefinition {
+            let command = |(key, module, command, input): &(&str, &str, &str, &str)| {
+                let command = json!({
+                    "module": module, "command": command, "args": {},
+                    "input": { "ref": input }, "returns": "string",
+                });
+                (key.to_string(), command)
+            };
+            let commands: serde_json::Map<_, _> = commands.iter().map(command).collect();
+            serde_json::from_value(json!({
+                "entry": { "value_type": "string" }, "output": { "ref": "report" },
+                "commands": commands,
+            }))
+            .unwrap()
+        };
+        let chain = [
+            ("tokens", "hfst", "tokenize", "#/entry"),
+            ("blanks", "divvun", "blanktag", "tokens"),
+            ("speller", "divvun", "cgspell", "blanks"),
+            ("rules", "cg3", "vislcg3", "speller"),
+            ("report", "divvun", "suggest", "rules"),
+        ];
+        assert_eq!(
+            before_shared(&pipeline(&chain)),
+            ["#/entry", "tokens", "speller"]
+        );
+
+        let unknown = [
+            ("tokens", "hfst", "tokenize", "#/entry"),
+            ("report", "x", "y", "tokens"),
+        ];
+        assert_eq!(before_shared(&pipeline(&unknown)), ["#/entry", "tokens"]);
+
+        let mut fork = chain.to_vec();
+        fork.push(("more", "cg3", "vislcg3", "blanks"));
+        assert_eq!(before_shared(&pipeline(&fork)).len(), 6);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
