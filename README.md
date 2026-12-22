@@ -46,10 +46,9 @@ of a second for most, and seconds for a few. So, for each API:
 
 - `MAX_SEARCHES` searches run at once, and other requests wait.
 - A body over `MAX_BODY_BYTES` is answered with 413.
-- A request to `/speller` that takes over `REQUEST_TIME_LIMIT`, the wait
-  included, is answered with 504. It stops at its next word, as it does when its
-  client leaves. `/grammar` has no such limit, since its pipeline goes through a
-  whole text once it has begun.
+- A request that takes over `REQUEST_TIME_LIMIT`, the wait included, is answered
+  with 504. It stops at its next word, as it does when its client leaves, or for
+  `/grammar` also at the next line of the text.
 
 ## Configuration
 
@@ -64,8 +63,7 @@ to `localhost:4000`.
 runs at once, 4 by default. A search takes up to about 300 MB while it runs, so
 this bounds the worker's memory.
 
-`REQUEST_TIME_LIMIT` is how many seconds a request to `/speller` may take, 60 by
-default.
+`REQUEST_TIME_LIMIT` is how many seconds a request may take, 60 by default.
 
 `MAX_BODY_BYTES` is how many bytes a request's body may have, 1048576 by
 default, which is also where the ingress stops them.

@@ -12,6 +12,7 @@ use poem::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    future::Future,
     num::{NonZeroU64, NonZeroUsize},
     path::Path,
     sync::Arc,
@@ -94,6 +95,7 @@ async fn preferences_get(
 async fn process(
     Data(grammar): Data<&Grammar>,
     Data(lang): Data<&Language>,
+    Data(limit): Data<&TimeLimit>,
     Json(body): Json<ProcessInput>,
     Query(query): Query<ProcessQuery>,
     req: &Request,
@@ -156,9 +158,10 @@ async fn process(
         id: suggest_config
     });
 
-    let output = match grammar.0.run(config, text.to_string()).await {
+    let run = grammar.0.run(config, text.to_string());
+    let output = match checked("/grammar", text, *limit, run).await {
         Ok(output) => output,
-        Err(status) => return status.into_response(),
+        Err(answer) => return answer.into_response(),
     };
 
     let Some(result_errs) = output.get("errors").and_then(|x| x.as_array()) else {
@@ -216,6 +219,25 @@ async fn process(
     .into_response()
 }
 
+/// Waits for `check`, which `api` runs over `text`, for up to `limit`. Gives the
+/// status and the body to answer with if it fails or takes longer.
+async fn checked<T>(
+    api: &str,
+    text: &str,
+    limit: TimeLimit,
+    check: impl Future<Output = Result<T, StatusCode>>,
+) -> Result<T, (StatusCode, String)> {
+    let Ok(checked) = tokio::time::timeout(limit.0, check).await else {
+        let bytes = text.len();
+        let limit = limit.0;
+        tracing::warn!("{api} gave up on {bytes} bytes of text after {limit:?}");
+        let message =
+            format!("the text was not checked within {limit:?}: send it in shorter parts");
+        return Err((StatusCode::GATEWAY_TIMEOUT, message));
+    };
+    checked.map_err(|status| (status, String::new()))
+}
+
 const PAGE: &str = include_str!("../index.html");
 
 /// The pipeline of the proofing bundle that `/speller` runs. `/grammar` runs
@@ -231,7 +253,7 @@ struct Speller(Arc<Pipeline>);
 #[derive(Debug, Clone)]
 struct Language(Option<String>);
 
-/// How long a request to `/speller` may take, waiting for its turn included.
+/// How long a request may take, waiting for its turn included.
 #[derive(Clone, Copy)]
 struct TimeLimit(Duration);
 
@@ -244,11 +266,12 @@ async fn process_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 async fn process_post(
     grammar: Data<&Grammar>,
     lang: Data<&Language>,
+    limit: Data<&TimeLimit>,
     body: Json<ProcessInput>,
     query: Query<ProcessQuery>,
     req: &Request,
 ) -> impl IntoResponse {
-    process(grammar, lang, body, query, req).await
+    process(grammar, lang, limit, body, query, req).await
 }
 
 #[handler]
@@ -274,25 +297,14 @@ async fn speller_post(
     Data(limit): Data<&TimeLimit>,
     Json(body): Json<speller::SpellerInput>,
 ) -> impl IntoResponse {
-    match tokio::time::timeout(limit.0, spell(speller, &body.text)).await {
-        Ok(Ok(results)) => Json(speller::SpellerResponse {
+    let check = spell(speller, &body.text);
+    match checked("/speller", &body.text, *limit, check).await {
+        Ok(results) => Json(speller::SpellerResponse {
             text: body.text,
             results,
         })
         .into_response(),
-        Ok(Err(status)) => status.into_response(),
-        Err(_) => {
-            let bytes = body.text.len();
-            tracing::warn!(
-                "speller: gave up on {bytes} bytes of text after {:?}",
-                limit.0
-            );
-            let message = format!(
-                "the text was not checked within {:?}: send it in shorter parts",
-                limit.0
-            );
-            (StatusCode::GATEWAY_TIMEOUT, message).into_response()
-        }
+        Err(answer) => answer.into_response(),
     }
 }
 
@@ -359,19 +371,25 @@ async fn health_check_deep(req: &Request) -> impl IntoResponse {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    if let Err(status) = spell(speller, "health check").await {
+    let Some(limit) = req.data::<TimeLimit>() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let text = "health check";
+    if let Err((status, _)) = checked("/speller", text, *limit, spell(speller, text)).await {
         return status.into_response();
     }
 
     let body = ProcessInput {
-        text: "health check".to_string(),
+        text: text.to_string(),
         ignore: None,
         ignore_tags: None,
     };
 
     let query = ProcessQuery { encoding: None };
 
-    let res = process(Data(grammar), Data(lang), Json(body), Query(query), req)
+    let (grammar, lang, limit) = (Data(grammar), Data(lang), Data(limit));
+    let res = process(grammar, lang, limit, Json(body), Query(query), req)
         .await
         .into_response();
 
@@ -427,7 +445,7 @@ struct Cli {
     #[arg(long, env = "MAX_SEARCHES", default_value = "4")]
     max_searches: NonZeroUsize,
 
-    /// Seconds a request to /speller may take before it is answered with 504
+    /// Seconds a request may take before it is answered with 504
     #[arg(long, env = "REQUEST_TIME_LIMIT", default_value = "60")]
     request_time_limit: NonZeroU64,
 
@@ -526,7 +544,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use divvun_runtime::bundle::Bundle;
-    use poem::test::TestClient;
+    use poem::{Endpoint, test::TestClient};
+
+    pub(crate) const LONG: TimeLimit = TimeLimit(Duration::from_secs(60));
 
     fn client() -> TestClient<impl poem::Endpoint> {
         TestClient::new(routes().data(Language(Some("se".to_string()))))
@@ -626,7 +646,7 @@ mod tests {
     /// A speller that knows the one word `cat`, and may write a `k` as a `c` at
     /// a weight of 5.1, to which divvun-fst adds 10 for a change to the first
     /// letter.
-    async fn speller_of_cat() -> Speller {
+    pub(crate) async fn speller_of_cat() -> Speller {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");
         write_thfst(
@@ -669,6 +689,169 @@ mod tests {
         Speller(Arc::new(Pipeline::new(bundle.unwrap(), 1).unwrap()))
     }
 
+    /// Writes to `path` a transducer that accepts nothing, in HFST's optimized
+    /// lookup format: no entry of its two tables is in use.
+    fn write_hfstol(path: &Path) {
+        let mut file = b"HFST\0\x1a\0\0version\x003.3\0type\0HFST_OLW\0".to_vec();
+        for symbols in [1u16, 1] {
+            file.extend(symbols.to_le_bytes());
+        }
+        let (index, transitions, states, arcs, weighted) = (2u32, 1u32, 1u32, 0u32, 1u32);
+        for number in [index, transitions, states, arcs, weighted] {
+            file.extend(number.to_le_bytes());
+        }
+        file.extend([0; 8 * 4]);
+        file.extend(b"@_EPSILON_SYMBOL_@\0");
+        file.extend([0xFF; 2 * 6]);
+        file.extend([0xFF; 8]);
+        file.extend(f32::INFINITY.to_le_bytes());
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// A grammar checker of texts that are CG-3 streams: a grammar, which CG-3
+    /// fails to run on a reading with the tag `Fail`, then `cg3.mwesplit`, and
+    /// then `last`, commands that end in one named `report`.
+    async fn grammar_with(last: serde_json::Value) -> Grammar {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        write_hfstol(&assets.join("generator.hfstol"));
+        let rules = "DELIMITERS = \"<.>\" ;\nADDCOHORT (Tag) AFTER (Fail) ;\n";
+        std::fs::write(assets.join("grammar.cg3"), rules).unwrap();
+        let mut commands = json!({
+            "rules": {
+                "module": "cg3",
+                "command": "vislcg3",
+                "args": { "model_path": { "type": "path", "value": "grammar.cg3" } },
+                "input": { "ref": "#/entry" },
+                "returns": "string",
+            },
+            "split": {
+                "module": "cg3",
+                "command": "mwesplit",
+                "args": {},
+                "input": { "ref": "rules" },
+                "returns": "string",
+            },
+        });
+        (commands.as_object_mut().unwrap()).extend(last.as_object().unwrap().clone());
+        let pipeline = json!({
+            "entry": { "value_type": "string" },
+            "output": { "ref": "report" },
+            "commands": commands,
+        });
+        std::fs::write(dir.path().join("pipeline.json"), pipeline.to_string()).unwrap();
+        let bundle = Bundle::from_path(dir.path()).await;
+        Grammar(Arc::new(Pipeline::new(bundle.unwrap(), 4).unwrap()))
+    }
+
+    fn suggest(input: &str) -> serde_json::Value {
+        json!({
+            "module": "divvun",
+            "command": "suggest",
+            "args": { "model_path": { "type": "path", "value": "generator.hfstol" } },
+            "input": { "ref": input },
+            "returns": "json",
+        })
+    }
+
+    pub(crate) async fn grammar() -> Grammar {
+        grammar_with(json!({ "report": suggest("split") })).await
+    }
+
+    /// The CG-3 stream of a text that says `word` `length` times, each with the
+    /// tag `tag`.
+    pub(crate) fn stream(word: &str, tag: &str, length: usize) -> String {
+        format!("\"<{word}>\"\n\t\"{word}\" {tag}\n").repeat(length)
+    }
+
+    pub(crate) fn api(
+        grammar: Grammar,
+        speller: Speller,
+        limit: TimeLimit,
+    ) -> TestClient<impl Endpoint> {
+        let app = routes().data(grammar).data(speller).data(limit);
+        TestClient::new(app.data(Language(None)))
+    }
+
+    /// The status `api` answers `text` with, and its body.
+    pub(crate) async fn post(
+        client: &TestClient<impl Endpoint>,
+        api: &str,
+        text: &str,
+    ) -> (StatusCode, String) {
+        let request = client.post(api).body_json(&json!({ "text": text }));
+        let response = request.send().await.0;
+        let status = response.status();
+        (status, response.into_body().into_string().await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_grammar_checker_gives_the_text_and_its_errors() {
+        let client = api(grammar().await, speller_of_cat().await, LONG);
+        let text = stream("ä", "N", 1) + ": \n" + &stream("čáhci", "N &typo", 1);
+        let answer = concat!(
+            r#"{"text":"ä čáhci","errs":[{"error_text":"čáhci","start_index":2,"end_index":7,"#,
+            r#""error_code":"typo","description":"typo","suggestions":[],"title":"typo"}]}"#,
+        );
+        assert_eq!(
+            post(&client, "/grammar", &text).await,
+            (StatusCode::OK, answer.to_string())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn each_request_gets_its_own_answer() {
+        let client = Arc::new(api(grammar().await, speller_of_cat().await, LONG));
+        let mut requests = Vec::new();
+        for n in 0..1000 {
+            let text = stream(&format!("word{n}"), "N &typo", 1 + n % 7);
+            let alone = post(&client, "/grammar", &text).await;
+            let word = format!(r#""error_text":"word{n}""#);
+            assert_eq!(alone.1.matches(&word).count(), 1 + n % 7, "{}", alone.1);
+            requests.push((text, alone));
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for n in 0..16 {
+            let (client, requests) = (Arc::clone(&client), requests.clone());
+            tasks.spawn(async move {
+                let mut others = 0;
+                for _ in 0..10 {
+                    for (text, alone) in requests.iter().skip(n).step_by(16) {
+                        others += usize::from(post(&client, "/grammar", text).await != *alone);
+                    }
+                }
+                others
+            });
+        }
+        let others: usize = tasks.join_all().await.into_iter().sum();
+        assert_eq!(others, 0, "answers that were another request's");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_dropped_request_leaves_no_answer_for_the_next() {
+        let client = api(grammar().await, speller_of_cat().await, LONG);
+        let short: Vec<String> = (0..5)
+            .map(|n| stream(&format!("word{n}"), "N &typo", 1))
+            .collect();
+        let mut alone = Vec::new();
+        for text in &short {
+            alone.push(post(&client, "/grammar", text).await);
+        }
+        let long = stream("gone", "N &typo", 10_000);
+        for wait in [5, 20, 80] {
+            let request = post(&client, "/grammar", &long);
+            let dropped = tokio::time::timeout(Duration::from_millis(wait), request);
+            assert!(
+                dropped.await.is_err(),
+                "it was answered before it was dropped"
+            );
+            for (text, alone) in short.iter().zip(&alone) {
+                assert_eq!(post(&client, "/grammar", text).await, *alone);
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_speller_answers_each_word_as_divvun_worker_speller_did() {
         let app = (routes().data(speller_of_cat().await)).data(TimeLimit(Duration::from_secs(60)));
@@ -700,16 +883,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_text_over_the_time_limit_is_a_gateway_timeout() {
-        let app = (routes().data(speller_of_cat().await)).data(TimeLimit(Duration::ZERO));
-        let response = TestClient::new(app)
-            .post("/speller")
-            .body_json(&json!({ "text": "kat ".repeat(1000) }))
-            .send()
-            .await;
-        response.assert_status(StatusCode::GATEWAY_TIMEOUT);
-        response
-            .assert_text("the text was not checked within 0ns: send it in shorter parts")
-            .await;
+        let limit = TimeLimit(Duration::ZERO);
+        let client = api(grammar().await, speller_of_cat().await, limit);
+        let message = "the text was not checked within 0ns: send it in shorter parts";
+        for (api, text) in [
+            ("/speller", "kat ".repeat(1000)),
+            ("/grammar", stream("kat", "N", 1000)),
+        ] {
+            let answer = post(&client, api, &text).await;
+            assert_eq!(answer, (StatusCode::GATEWAY_TIMEOUT, message.to_string()));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
