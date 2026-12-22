@@ -4,7 +4,6 @@ use std::{path::Path, sync::Arc};
 
 use divvun_runtime::{bundle::Bundle, modules::PipelineValue};
 use futures_util::StreamExt;
-use poem::http::StatusCode;
 use tokio::{runtime::Runtime, task::JoinSet};
 
 /// A pipeline of the bundle, and the threads it runs on.
@@ -46,7 +45,8 @@ impl Pipeline {
     }
 
     /// Runs the pipeline over `text`, giving the JSON it answers with.
-    /// `config` holds each command's configuration under the command's id.
+    /// `config` holds each command's configuration under the command's id. Fails
+    /// with what went wrong.
     ///
     /// Dropping the future cancels the run: it ends once the tokenizer has done
     /// the line it is on, the grammar the sentences it has read, or a search
@@ -55,7 +55,7 @@ impl Pipeline {
         self: &Arc<Self>,
         config: serde_json::Value,
         text: String,
-    ) -> Result<serde_json::Value, StatusCode> {
+    ) -> Result<serde_json::Value, String> {
         let runtime = self.runtime.as_ref().expect("only dropping takes it");
         let pipeline = Arc::clone(self);
         // Dropping the set, unlike a JoinHandle, ends its task.
@@ -66,10 +66,8 @@ impl Pipeline {
         );
         match task.join_next().await {
             Some(Ok(output)) => output,
-            failed => {
-                tracing::error!("The pipeline's task failed: {:?}", failed);
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
-            }
+            Some(Err(e)) => Err(format!("the run ended early: {e}")),
+            None => Err("the run never began".to_string()),
         }
     }
 }
@@ -88,16 +86,11 @@ async fn run(
     bundle: &Bundle,
     config: serde_json::Value,
     text: String,
-) -> Result<serde_json::Value, StatusCode> {
+) -> Result<serde_json::Value, String> {
     tracing::debug!("pipeline: config={config}");
     tracing::debug!("pipeline: creating");
-    let pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
+    let pipeline = bundle.create(config).await;
+    let pipeline = pipeline.map_err(|e| format!("could not create the pipeline: {e}"))?;
 
     tracing::debug!("pipeline: created, forwarding input");
     let mut stream = pipeline.forward(PipelineValue::String(text)).await;
@@ -108,18 +101,8 @@ async fn run(
             tracing::debug!("pipeline: got output");
             Ok(output)
         }
-        Some(Ok(x)) => {
-            tracing::error!("{:?}", x);
-            tracing::error!("Unexpected output type from pipeline");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        Some(Err(e)) => {
-            tracing::error!("Failed to process text: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        None => {
-            tracing::error!("No output from pipeline");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        Some(Ok(_)) => Err("the pipeline did not answer with JSON".to_string()),
+        Some(Err(e)) => Err(format!("the pipeline failed: {e}")),
+        None => Err("the pipeline gave no output".to_string()),
     }
 }

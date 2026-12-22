@@ -68,7 +68,9 @@ this bounds the worker's memory.
 `MAX_BODY_BYTES` is how many bytes a request's body may have, 1048576 by
 default, which is also where the ingress stops them.
 
-`RUST_LOG` sets the log level.
+`RUST_LOG` says what is logged, from `info` up without it. At no level does that
+include a text that was checked. A text that could not be, or not in time, is
+logged once, up to its first 1000 characters, with the reason.
 
 ## Kubernetes
 

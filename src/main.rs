@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+mod logs;
 mod pipeline;
 mod serve;
 mod speller;
@@ -105,7 +106,7 @@ async fn process(
         Some("utf-16") | None => true,
         Some("utf-8") => false,
         Some(enc) => {
-            tracing::error!("Unsupported encoding: {}", enc);
+            tracing::error!("Unsupported encoding: {}", logs::excerpt(enc));
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
@@ -142,39 +143,18 @@ async fn process(
     }
 
     tracing::info!(
-        "process: text={:?}, encoding={}",
-        text,
+        "process: {} bytes, encoding={}",
+        text.len(),
         if is_utf16 { "utf-16" } else { "utf-8" }
     );
 
-    let Some((id, _)) =
-        (grammar.0.bundle).command::<divvun_runtime::modules::divvun::Suggest>(None)
-    else {
-        tracing::error!("Suggest command not found in bundle");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-
-    let config = serde_json::json!({
-        id: suggest_config
-    });
-
-    let run = grammar.0.run(config, text.to_string());
-    let output = match checked("/grammar", text, *limit, run).await {
-        Ok(output) => output,
+    let check = check_grammar(grammar, suggest_config, text);
+    let (result_text, result_errs) = match checked("/grammar", text, *limit, check).await {
+        Ok(report) => report,
         Err(answer) => return answer.into_response(),
     };
 
-    let Some(result_errs) = output.get("errors").and_then(|x| x.as_array()) else {
-        tracing::error!("Expected 'errors' array in pipeline output");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let result_text = output
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or(text)
-        .to_string();
-
-    tracing::debug!("Pipeline output: {:?}", result_errs);
+    tracing::debug!("process: {} errors", result_errs.len());
 
     let result = result_errs
         .iter()
@@ -219,23 +199,59 @@ async fn process(
     .into_response()
 }
 
-/// Waits for `check`, which `api` runs over `text`, for up to `limit`. Gives the
-/// status and the body to answer with if it fails or takes longer.
+/// The text and the errors that the grammar pipeline gives for `text`, with
+/// `config` for its `divvun.suggest`.
+async fn check_grammar(
+    grammar: &Grammar,
+    config: serde_json::Value,
+    text: &str,
+) -> Result<(String, Vec<serde_json::Value>), String> {
+    let (id, _) = (grammar.0.bundle)
+        .command::<divvun_runtime::modules::divvun::Suggest>(None)
+        .ok_or("the bundle has no divvun.suggest command")?;
+    let output = grammar
+        .0
+        .run(json!({ id: config }), text.to_string())
+        .await?;
+    let serde_json::Value::Object(mut report) = output else {
+        return Err("the pipeline did not answer with a report".to_string());
+    };
+    let Some(serde_json::Value::Array(errors)) = report.remove("errors") else {
+        return Err("the pipeline answered without an array of errors".to_string());
+    };
+    let checked = match report.remove("text") {
+        Some(serde_json::Value::String(checked)) => checked,
+        _ => text.to_string(),
+    };
+    // cg3.vislcg3 and cg3.mwesplit do not fail when the CG-3 engine does: they
+    // log why, and give nothing to the commands after them.
+    if checked.is_empty() && !text.is_empty() {
+        return Err("the pipeline gave none of the text back, as when CG-3 fails".to_string());
+    }
+    Ok((checked, errors))
+}
+
+/// Waits for `check`, which `api` runs over `text`, for up to `limit`. If it
+/// fails or takes longer, logs the text, since nothing else tells what went
+/// wrong, and gives the status and the body to answer with.
 async fn checked<T>(
     api: &str,
     text: &str,
     limit: TimeLimit,
-    check: impl Future<Output = Result<T, StatusCode>>,
+    check: impl Future<Output = Result<T, String>>,
 ) -> Result<T, (StatusCode, String)> {
-    let Ok(checked) = tokio::time::timeout(limit.0, check).await else {
-        let bytes = text.len();
-        let limit = limit.0;
-        tracing::warn!("{api} gave up on {bytes} bytes of text after {limit:?}");
-        let message =
-            format!("the text was not checked within {limit:?}: send it in shorter parts");
-        return Err((StatusCode::GATEWAY_TIMEOUT, message));
+    let (reason, answer) = match tokio::time::timeout(limit.0, check).await {
+        Ok(Ok(checked)) => return Ok(checked),
+        Ok(Err(reason)) => (reason, (StatusCode::INTERNAL_SERVER_ERROR, String::new())),
+        Err(_) => {
+            let reason = format!("the text was not checked within {:?}", limit.0);
+            let message = format!("{reason}: send it in shorter parts");
+            (reason, (StatusCode::GATEWAY_TIMEOUT, message))
+        }
     };
-    checked.map_err(|status| (status, String::new()))
+    let (text, reason) = (logs::excerpt(text), logs::excerpt(&reason));
+    tracing::error!("{api} could not check {text}: {reason}");
+    Err(answer)
 }
 
 const PAGE: &str = include_str!("../index.html");
@@ -281,13 +297,10 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 
 /// Checks each word of `text`, as `spell.suggest` splits it, with suggestions
 /// for the correct words too.
-async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, StatusCode> {
+async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, String> {
     let output = speller.0.run(json!({}), text.to_string()).await?;
     speller::results(output).map_err(|e| {
-        tracing::error!(
-            "The {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}"
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
+        format!("the {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}")
     })
 }
 
@@ -456,7 +469,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    logs::init();
     let cli = Cli::parse();
 
     loop {
@@ -759,6 +772,18 @@ mod tests {
         grammar_with(json!({ "report": suggest("split") })).await
     }
 
+    /// One whose `divvun.suggest` fails on every text, since it is given JSON.
+    pub(crate) async fn grammar_that_fails() -> Grammar {
+        let json = json!({
+            "module": "cg3",
+            "command": "to_json",
+            "args": {},
+            "input": { "ref": "split" },
+            "returns": "json",
+        });
+        grammar_with(json!({ "json": json, "report": suggest("json") })).await
+    }
+
     /// The CG-3 stream of a text that says `word` `length` times, each with the
     /// tag `tag`.
     pub(crate) fn stream(word: &str, tag: &str, length: usize) -> String {
@@ -798,6 +823,20 @@ mod tests {
             post(&client, "/grammar", &text).await,
             (StatusCode::OK, answer.to_string())
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_the_grammar_fails_on_is_an_error() {
+        let speller = speller_of_cat().await;
+        let client = api(grammar().await, speller.clone(), LONG);
+        let failed = (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+        let fails = stream("guolli", "Fail", 1);
+        assert_eq!(post(&client, "/grammar", &fails).await, failed);
+        assert_eq!(post(&client, "/grammar", "").await.0, StatusCode::OK);
+
+        let client = api(grammar_that_fails().await, speller, LONG);
+        let text = stream("guolli", "N", 1);
+        assert_eq!(post(&client, "/grammar", &text).await, failed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
