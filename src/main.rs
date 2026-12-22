@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
 
+mod logs;
 mod long_words;
 mod turns;
 
@@ -132,7 +133,7 @@ async fn process(
         }
     }
 
-    tracing::info!("process: text={:?}, encoding={}", text, if is_utf16 { "utf-16" } else { "utf-8" });
+    tracing::info!("process: {} bytes, encoding={}", text.len(), if is_utf16 { "utf-16" } else { "utf-8" });
 
     let Some((id, _)) = bundle.command::<divvun_runtime::modules::divvun::Suggest>(None) else {
         tracing::error!("Suggest command not found in bundle");
@@ -157,7 +158,7 @@ async fn process(
         Err(status) => return status.into_response(),
     };
 
-    tracing::debug!("Pipeline output: {:?}", result_errs);
+    tracing::debug!("process: {} errors", result_errs.len());
 
     let result = result_errs
         .iter()
@@ -203,45 +204,39 @@ async fn process(
 }
 
 /// Runs the bundle's pipeline over `text`: the text it checked, and its errors.
+///
+/// Logs the text when that fails, since nothing else tells what went wrong.
 async fn run_pipeline(
     bundle: &Arc<Bundle>,
     config: serde_json::Value,
     text: &str,
 ) -> Result<(String, Vec<serde_json::Value>), StatusCode> {
-    let output = turns::run(bundle, config, text.to_string()).await?;
+    let run = turns::run(bundle, config, text.to_string()).await;
+    run.and_then(|output| report(output, text)).map_err(|e| {
+        tracing::error!("Could not check {}: {e}", logs::excerpt(text));
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
 
-    match output {
-        PipelineValue::Json(s) => match s {
-            serde_json::Value::Object(obj) => {
-                let checked = obj.get("text").and_then(|v| v.as_str()).unwrap_or(text);
-                if !long_words::is_copy(text, checked) {
-                    tracing::error!(
-                        "The pipeline answered with another text: {} bytes for one of {}",
-                        checked.len(),
-                        text.len()
-                    );
-                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-                let text = checked.to_string();
-                let errs = match obj.get("errors") {
-                    Some(serde_json::Value::Array(x)) => x.clone(),
-                    _ => {
-                        tracing::error!("Expected 'errors' array in pipeline output");
-                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                    }
-                };
-                Ok((text, errs))
-            }
-            _ => {
-                tracing::error!("Expected JSON object from pipeline");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        },
-        x => {
-            tracing::error!("{:?}", x);
-            tracing::error!("Unexpected output type from pipeline");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
+/// The text and the errors in the pipeline's `output` for `text`, or what is
+/// wrong with it, without anything in it, since it may be for another text.
+fn report(
+    output: PipelineValue,
+    text: &str,
+) -> Result<(String, Vec<serde_json::Value>), String> {
+    let PipelineValue::Json(serde_json::Value::Object(mut output)) = output else {
+        return Err("the pipeline did not answer with a JSON object".to_string());
+    };
+    let checked = match output.remove("text") {
+        Some(serde_json::Value::String(checked)) => checked,
+        _ => text.to_string(),
+    };
+    if !long_words::is_copy(text, &checked) {
+        return Err("the pipeline answered with another text".to_string());
+    }
+    match output.remove("errors") {
+        Some(serde_json::Value::Array(errors)) => Ok((checked, errors)),
+        _ => Err("the pipeline answered without an array of errors".to_string()),
     }
 }
 
@@ -358,7 +353,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    logs::init();
     let cli = Cli::parse();
 
     loop {

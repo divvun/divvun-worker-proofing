@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use divvun_runtime::{bundle::Bundle, modules::PipelineValue};
 use futures_util::StreamExt;
-use poem::http::StatusCode;
 use tokio::sync::Mutex;
 
 /// Held by the one run there is. Requests take it in the order they came.
@@ -24,39 +23,32 @@ static TURN: Mutex<()> = Mutex::const_new(());
 /// Runs the bundle's pipeline over `text` once no other run is in it.
 ///
 /// Dropping the future before its turn runs nothing. After that the run goes on
-/// to its end all the same, so that every answer is taken.
+/// to its end all the same, so that every answer is taken. Fails with what went
+/// wrong.
 pub async fn run(
     bundle: &Arc<Bundle>,
     config: serde_json::Value,
     text: String,
-) -> Result<PipelineValue, StatusCode> {
+) -> Result<PipelineValue, String> {
     let turn = TURN.lock().await;
     let bundle = Arc::clone(bundle);
     let run = tokio::spawn(async move {
         let _turn = turn;
         run_now(&bundle, config, text).await
     });
-    run.await.unwrap_or_else(|e| {
-        // Not what it panicked with, which may quote the text.
-        tracing::error!("The run ended early: panicked={}", e.is_panic());
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
-    })
+    run.await
+        .unwrap_or_else(|e| Err(format!("the run ended early: {e:?}")))
 }
 
 async fn run_now(
     bundle: &Bundle,
     config: serde_json::Value,
     text: String,
-) -> Result<PipelineValue, StatusCode> {
+) -> Result<PipelineValue, String> {
     tracing::debug!("process: config={config}");
     tracing::debug!("process: creating pipeline");
-    let mut pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
+    let pipeline = bundle.create(config).await;
+    let mut pipeline = pipeline.map_err(|e| format!("could not create the pipeline: {e:?}"))?;
 
     tracing::debug!("process: pipeline created, forwarding input");
     let mut stream = pipeline.forward(PipelineValue::String(text)).await;
@@ -67,26 +59,20 @@ async fn run_now(
             tracing::debug!("process: got pipeline output");
             Ok(output)
         }
-        Some(Err(e)) => {
-            tracing::error!("Failed to process text: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        None => {
-            tracing::error!("No output from pipeline");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        Some(Err(e)) => Err(format!("the pipeline failed: {e:?}")),
+        None => Err("the pipeline gave no output".to_string()),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
 
     /// A bundle of two of the commands that all requests share, which give a CG
     /// stream back as it is.
-    async fn bundle(name: &str) -> Arc<Bundle> {
+    pub async fn bundle(name: &str) -> Arc<Bundle> {
         let dir = std::env::temp_dir().join(format!("turns-{}-{name}", std::process::id()));
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         let grammar = "DELIMITERS = \"<.>\" ;\nADD (Seen) TARGET (Never) ;\n";
@@ -113,7 +99,7 @@ mod tests {
     }
 
     /// The CG stream of a text that says `word` `length` times.
-    fn stream(word: &str, length: usize) -> String {
+    pub fn stream(word: &str, length: usize) -> String {
         format!("\"<{word}>\"\n\t\"{word}\" N\n").repeat(length)
     }
 
