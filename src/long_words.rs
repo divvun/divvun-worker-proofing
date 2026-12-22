@@ -102,6 +102,13 @@ fn place(error: &Value, part: &str, places: &[(usize, usize)]) -> Option<(usize,
     (there == form || form.contains(is_letter)).then_some((start, end))
 }
 
+/// Whether `checked` can be the runtime's copy of `text`: whether its letters
+/// stand in a row in `text`, and all else in it between them. That tells the
+/// copies of two sentences apart, but not of two texts of a word or two.
+pub fn is_copy(text: &str, checked: &str) -> bool {
+    checked.is_empty() || align(text, checked).is_some()
+}
+
 /// For each byte of `checked`, the runtime's copy of `part`, where the
 /// character there starts in `part`, and where the one before it ends.
 ///
@@ -392,6 +399,28 @@ mod tests {
         assert_eq!(there(error(9, ".")), Some("."));
         assert_eq!(there(error(8, "-.")), None);
         assert_eq!(there(error(11, "ja")), Some("ja"));
+    }
+
+    #[test]
+    fn a_copy_of_another_text_is_none_of_this_one() {
+        let text = "Mun lean boahtán ruoktot, 8. beaivve";
+        for (checked, copy) in [
+            (text, true),
+            ("lean boahtán ruoktot, . beaivve", true),
+            ("Mun lea boahtán ruoktot, 8. beaivve", false),
+            ("", true),
+            ("Mun lean boahtán ruoktot, . beaivve ja", false),
+            ("Mun lean vuolgán ruoktot", false),
+            ("Son ii leat boahtán", false),
+        ] {
+            assert_eq!(is_copy(text, checked), copy, "{checked:?}");
+        }
+        assert!(is_copy(
+            "Mun \u{939}\u{93f}\u{928} lean",
+            "Mun \u{939}\u{928} lean"
+        ));
+        assert!(is_copy("", ""));
+        assert!(!is_copy("", "Mun lean"));
     }
 
     #[tokio::test]

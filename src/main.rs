@@ -1,7 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
 use divvun_runtime::{bundle::Bundle, modules::PipelineValue, util::parse_accept_language};
-use futures_util::StreamExt;
 use poem::{
     get, handler,
     http::StatusCode,
@@ -16,6 +15,7 @@ use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
 
 mod long_words;
+mod turns;
 
 #[derive(serde::Deserialize)]
 struct ProcessInput {
@@ -204,49 +204,25 @@ async fn process(
 
 /// Runs the bundle's pipeline over `text`: the text it checked, and its errors.
 async fn run_pipeline(
-    bundle: &Bundle,
+    bundle: &Arc<Bundle>,
     config: serde_json::Value,
     text: &str,
 ) -> Result<(String, Vec<serde_json::Value>), StatusCode> {
-    tracing::debug!("process: config={config}");
-    tracing::debug!("process: creating pipeline");
-    let mut pipeline = match bundle.create(config).await {
-        Ok(pipeline) => pipeline,
-        Err(e) => {
-            tracing::error!("Failed to create pipeline: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-
-    tracing::debug!("process: pipeline created, forwarding input");
-    let mut stream = pipeline.forward(PipelineValue::String(text.to_string())).await;
-
-    tracing::debug!("process: awaiting stream.next()");
-    let output = match stream.next().await {
-        Some(output) => match output {
-            Ok(output) => {
-                tracing::debug!("process: got pipeline output");
-                output
-            }
-            Err(e) => {
-                tracing::error!("Failed to process text: {:?}", e);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        },
-        None => {
-            tracing::error!("No output from pipeline");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
+    let output = turns::run(bundle, config, text.to_string()).await?;
 
     match output {
         PipelineValue::Json(s) => match s {
             serde_json::Value::Object(obj) => {
-                let text = obj
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(text)
-                    .to_string();
+                let checked = obj.get("text").and_then(|v| v.as_str()).unwrap_or(text);
+                if !long_words::is_copy(text, checked) {
+                    tracing::error!(
+                        "The pipeline answered with another text: {} bytes for one of {}",
+                        checked.len(),
+                        text.len()
+                    );
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                let text = checked.to_string();
                 let errs = match obj.get("errors") {
                     Some(serde_json::Value::Array(x)) => x.clone(),
                     _ => {
