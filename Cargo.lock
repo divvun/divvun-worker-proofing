@@ -762,8 +762,8 @@ dependencies = [
 
 [[package]]
 name = "divvun-runtime"
-version = "0.4.2"
-source = "git+https://github.com/divvun/divvun-runtime#8e41007bbdbdaaf65bf18223c306d356cddb5937"
+version = "0.4.3"
+source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -805,15 +805,15 @@ dependencies = [
 [[package]]
 name = "divvun-runtime-build-info"
 version = "0.0.0"
-source = "git+https://github.com/divvun/divvun-runtime#8e41007bbdbdaaf65bf18223c306d356cddb5937"
+source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
 dependencies = [
  "vergen-gitcl",
 ]
 
 [[package]]
 name = "divvun-runtime-macros"
-version = "0.4.2"
-source = "git+https://github.com/divvun/divvun-runtime#8e41007bbdbdaaf65bf18223c306d356cddb5937"
+version = "0.4.3"
+source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1359,7 +1359,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "hfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#0a9d8d84af5c73dc1ab118dbbbd68c37c4fb7ff8"
+source = "git+https://github.com/divvun/hfst-rs#75b85cebfb1ce46d26ffa90662922c2cc000a319"
 dependencies = [
  "ariadne 0.5.1",
  "bytes",
@@ -1385,7 +1385,7 @@ dependencies = [
 [[package]]
 name = "hfst-openfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#0a9d8d84af5c73dc1ab118dbbbd68c37c4fb7ff8"
+source = "git+https://github.com/divvun/hfst-rs#75b85cebfb1ce46d26ffa90662922c2cc000a319"
 dependencies = [
  "anyhow",
  "rustfst",
