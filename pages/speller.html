@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Divvun Speller</title>
+    <meta charset="utf-8">
+    <style>%STYLE%</style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>Divvun Speller - Language: %LANG%</h1>
+    </div>
+
+    <div class="main-container narrow">
+      <div class="left-column">
+        <div class="textarea-container">
+          <label for="text">Enter text to check:</label>
+          <textarea id="text" placeholder="Type or paste your text here..."></textarea>
+        </div>
+
+        <button class="run-button" id="run">Check Spelling</button>
+
+        <div class="results-section">
+          <div class="results-header">
+            <h3>Results:</h3>
+            <div class="view-toggle">
+              <button class="toggle-btn active" data-view="formatted-view">Formatted</button>
+              <button class="toggle-btn" data-view="json-view">JSON</button>
+            </div>
+          </div>
+          <div class="results-content">
+            <div class="formatted-view" id="formatted-view">
+              <div class="text-display" id="text-display">Results will appear here...</div>
+              <div class="error-list" id="error-list"></div>
+            </div>
+            <pre class="json-view" id="json-view" hidden>Results will appear here...</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const byId = (id) => document.getElementById(id);
+
+      function element(name, className, ...children) {
+        const el = document.createElement(name);
+        el.className = className;
+        el.append(...children);
+        return el;
+      }
+
+      // The answer has the text's words in their order, but not their places.
+      function showText({ text, results }) {
+        const parts = [];
+        let end = 0;
+        for (const { word, is_correct } of results) {
+          const start = text.indexOf(word, end);
+          if (start === -1) continue;
+          parts.push(text.slice(end, start));
+          end = start + word.length;
+          parts.push(is_correct ? word : element("span", "error-highlight", word));
+        }
+        parts.push(text.slice(end));
+        byId("text-display").replaceChildren(...parts);
+      }
+
+      // Each misspelt word once, however often the text has it.
+      function showMisspelt({ results }) {
+        const misspelt = new Map(
+          results.filter((r) => !r.is_correct).map((r) => [r.word, r.suggestions]),
+        );
+        const items = [...misspelt].map(([word, suggestions]) =>
+          element(
+            "div",
+            "error-item",
+            element("div", "error-header", element("span", "error-text", word)),
+            suggestions.length === 0
+              ? element("div", "error-description", "No suggestions")
+              : element(
+                "div",
+                "suggestions",
+                ...suggestions.map(({ value, weight }) => {
+                  const suggestion = element("span", "suggestion", value);
+                  suggestion.title = `Weight ${weight.toFixed(2)}`;
+                  return suggestion;
+                }),
+              ),
+          )
+        );
+        if (items.length === 0) {
+          items.push(element("div", "no-errors", "✓ No misspelt words found!"));
+        }
+        byId("error-list").replaceChildren(...items);
+      }
+
+      function showMessage(message) {
+        byId("text-display").textContent = message;
+        byId("error-list").replaceChildren();
+        byId("json-view").textContent = message;
+      }
+
+      async function check() {
+        const button = byId("run");
+        button.disabled = true;
+        button.textContent = "Checking...";
+        showMessage("Checking...");
+        try {
+          const response = await fetch(location.href, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: byId("text").value }),
+          });
+          if (!response.ok) {
+            const reason = await response.text();
+            throw new Error(reason || `the server answered ${response.status}`);
+          }
+          const answer = await response.json();
+          showText(answer);
+          showMisspelt(answer);
+          byId("json-view").textContent = JSON.stringify(answer, null, 2);
+        } catch (error) {
+          showMessage(`Error: ${error.message}`);
+        } finally {
+          button.disabled = false;
+          button.textContent = "Check Spelling";
+        }
+      }
+
+      byId("run").addEventListener("click", check);
+
+      const toggles = document.querySelectorAll(".toggle-btn");
+      for (const toggle of toggles) {
+        toggle.addEventListener("click", () => {
+          for (const other of toggles) {
+            other.classList.toggle("active", other === toggle);
+            byId(other.dataset.view).hidden = other !== toggle;
+          }
+        });
+      }
+    </script>
+  </body>
+</html>

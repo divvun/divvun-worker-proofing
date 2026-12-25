@@ -3,7 +3,8 @@ FROM rust:trixie AS builder
 
 WORKDIR /usr/src/app
 
-COPY build.rs Cargo.toml Cargo.lock index.html ./
+COPY build.rs Cargo.toml Cargo.lock ./
+COPY pages ./pages
 COPY src ./src
 
 RUN cargo build --release --locked

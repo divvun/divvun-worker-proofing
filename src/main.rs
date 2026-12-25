@@ -255,7 +255,15 @@ async fn checked<T>(
     Err(answer)
 }
 
-const PAGE: &str = include_str!("../index.html");
+const GRAMMAR_PAGE: &str = include_str!("../pages/grammar.html");
+const SPELLER_PAGE: &str = include_str!("../pages/speller.html");
+
+/// One of the test pages, for `lang`, with the style the two share.
+fn page(html: &str, Language(lang): &Language) -> Html<String> {
+    let lang = lang.as_deref().unwrap_or("unknown");
+    let style = include_str!("../pages/style.css");
+    Html(html.replace("%STYLE%", style).replace("%LANG%", lang))
+}
 
 /// The pipeline of the proofing bundle that `/speller` runs. `/grammar` runs
 /// the bundle's default pipeline.
@@ -276,7 +284,7 @@ struct TimeLimit(Duration);
 
 #[handler]
 async fn process_get(Data(lang): Data<&Language>) -> impl IntoResponse {
-    Html(PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
+    page(GRAMMAR_PAGE, lang)
 }
 
 #[handler]
@@ -293,7 +301,7 @@ async fn process_post(
 
 #[handler]
 async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
-    Html(speller::PAGE.replace("%LANG%", lang.0.as_deref().unwrap_or("unknown"))).into_response()
+    page(SPELLER_PAGE, lang)
 }
 
 /// Checks each word of `text`, as `spell.suggest` splits it, with suggestions
@@ -594,6 +602,7 @@ mod tests {
                 body.contains("Language: se"),
                 "{path} does not name the language"
             );
+            assert!(body.contains(".run-button"), "{path} has no style");
         }
     }
 

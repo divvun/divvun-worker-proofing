@@ -45,52 +45,6 @@ pub fn results(output: serde_json::Value) -> serde_json::Result<Vec<SpellerResul
     Ok(results)
 }
 
-pub const PAGE: &str = r#"
-<!doctype html>
-<html>
-<head>
-<title>Divvun Speller</title>
-<meta charset="utf-8">
-<style>
-.container {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 16px;
-}
-
-</style>
-</head>
-<body>
-<div class="container">
-<h2>Language: %LANG%</h2>
-<textarea class="text"></textarea>
-<div>
-Result:
-<pre class="result"></pre>
-</div>
-<button class="doit">
-Run speller
-</button>
-<script>
-document.querySelector(".doit").addEventListener("click", () => {
-    const text = document.querySelector(".text").value;
-    fetch(location.href, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ text }),
-    }).then((r) => r.json()).then((r) => {
-        document.querySelector(".result").textContent = JSON.stringify(r, null, 2);
-    });
-});
-</script>
-</div>
-</body>
-</html>
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
