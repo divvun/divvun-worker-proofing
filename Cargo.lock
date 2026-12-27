@@ -463,7 +463,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cg3"
 version = "0.5.0"
-source = "git+https://github.com/divvun/cg3-rs#477716f8b9c3f495fd595051aac5835f98fcd150"
+source = "git+https://github.com/divvun/cg3-rs#c495355b414b3f509db43768fd2572cf4d60c5c9"
 dependencies = [
  "ariadne 0.6.0",
  "bitflags",
@@ -727,7 +727,7 @@ dependencies = [
 [[package]]
 name = "divvun-fst"
 version = "1.0.0-beta.13"
-source = "git+https://github.com/divvun/divvunspell#e1520dc502be4062e49d2e43d6ff6b1fc317fb0f"
+source = "git+https://github.com/divvun/divvunspell#ade9dc31174fcbd51e18e5d4ca39ebde83561406"
 dependencies = [
  "box-format",
  "byteorder",
@@ -762,8 +762,8 @@ dependencies = [
 
 [[package]]
 name = "divvun-runtime"
-version = "0.4.3"
-source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
+version = "0.4.4"
+source = "git+https://github.com/divvun/divvun-runtime#0d6abb526d56d555cc4cefc0cb5558cf25fae9d4"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -797,6 +797,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unic-langid",
+ "unicode-normalization",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -805,15 +806,15 @@ dependencies = [
 [[package]]
 name = "divvun-runtime-build-info"
 version = "0.0.0"
-source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
+source = "git+https://github.com/divvun/divvun-runtime#0d6abb526d56d555cc4cefc0cb5558cf25fae9d4"
 dependencies = [
  "vergen-gitcl",
 ]
 
 [[package]]
 name = "divvun-runtime-macros"
-version = "0.4.3"
-source = "git+https://github.com/divvun/divvun-runtime#f4b6c02eb54a06c2e11feb37e6424a492c22bb5c"
+version = "0.4.4"
+source = "git+https://github.com/divvun/divvun-runtime#0d6abb526d56d555cc4cefc0cb5558cf25fae9d4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1359,7 +1360,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "hfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#75b85cebfb1ce46d26ffa90662922c2cc000a319"
+source = "git+https://github.com/divvun/hfst-rs#7fd60a19e5a59a858d31332fb0a9561775084672"
 dependencies = [
  "ariadne 0.5.1",
  "bytes",
@@ -1385,7 +1386,7 @@ dependencies = [
 [[package]]
 name = "hfst-openfst"
 version = "0.1.0"
-source = "git+https://github.com/divvun/hfst-rs#75b85cebfb1ce46d26ffa90662922c2cc000a319"
+source = "git+https://github.com/divvun/hfst-rs#7fd60a19e5a59a858d31332fb0a9561775084672"
 dependencies = [
  "anyhow",
  "rustfst",
