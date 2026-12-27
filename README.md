@@ -50,6 +50,9 @@ Searching for suggestions takes far longer than checking a word: about a tenth
 of a second for most, and seconds for a few. So, for each API:
 
 - `MAX_SEARCHES` searches run at once, and other requests wait.
+- In `/speller`, each word's suggestion search stops after
+  `SPELLER_SEARCH_BUDGET` nodes popped, so a single long word cannot drive the
+  search to divvun-fst's 10 million step backstop.
 - A body over `MAX_BODY_BYTES` is answered with 413.
 - A request that takes over `REQUEST_TIME_LIMIT`, the wait included, is answered
   with 504. It stops at its next word, as it does when its client leaves, or for
@@ -67,6 +70,13 @@ to `localhost:4000`.
 `MAX_SEARCHES` is how many suggestion searches each of `/grammar` and `/speller`
 runs at once, 4 by default. A search takes up to about 300 MB while it runs, so
 this bounds the worker's memory.
+
+`SPELLER_SEARCH_BUDGET` is how many nodes `/speller` lets a word's suggestion
+search pop before it settles for what it has found, 1000000 by default. Without
+a cap, a single long word on a looping lexicon can reach divvun-fst's 10 million
+step backstop (~850 MB and several seconds); at 1000000, the same word stays
+around 115 MB and half a second while keeping the best suggestions on the
+heaviest lexicons.
 
 `REQUEST_TIME_LIMIT` is how many seconds a request may take, 60 by default.
 

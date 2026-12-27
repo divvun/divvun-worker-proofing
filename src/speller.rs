@@ -1,6 +1,9 @@
 //! The speller API of divvun-worker-speller, answered from the output of the
 //! proofing bundle's speller pipeline, divvun-runtime's `spell.suggest`.
 
+use std::num::NonZeroU64;
+
+use divvun_runtime::bundle::Bundle;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -35,6 +38,34 @@ pub struct SpellerSuggestion {
 /// How many suggestions a word gets, as divvun-worker-speller gave it. A
 /// bundle's own configuration may have the search find more.
 const SUGGESTIONS: usize = 10;
+
+/// How many nodes `/speller` lets a word's suggestion search pop before it
+/// settles for what it has found.
+///
+/// Without a cap, a single long word on a looping lexicon (such as `guolli`
+/// repeated 41 times in Northern Sámi) drives the search to divvun-fst's
+/// 10-million-step backstop (~850 MB and several seconds). At 1,000,000, that
+/// word stays around 115 MB and half a second while keeping the best
+/// suggestions intact on the heaviest lexicons.
+pub const DEFAULT_SEARCH_BUDGET: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+
+/// Pipeline configuration for every `spell.suggest` command of `bundle`'s
+/// loaded pipeline, capping each word's suggestion search at `search_budget`.
+pub fn config(bundle: &Bundle, search_budget: NonZeroU64) -> Result<serde_json::Value, String> {
+    let mut commands = serde_json::Map::new();
+    for (id, command) in &bundle.definition().commands {
+        if command.module == "spell" && command.command == "suggest" {
+            commands.insert(
+                id.clone(),
+                serde_json::json!({ "search_budget": search_budget.get() }),
+            );
+        }
+    }
+    if commands.is_empty() {
+        return Err("the bundle has no spell.suggest command".to_string());
+    }
+    Ok(serde_json::Value::Object(commands))
+}
 
 /// The words in `output`, `spell.suggest`'s, each with its best suggestions.
 pub fn results(output: serde_json::Value) -> serde_json::Result<Vec<SpellerResult>> {

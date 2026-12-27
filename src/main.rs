@@ -273,7 +273,10 @@ const SPELLER_PIPELINE: &str = "speller";
 struct Grammar(Arc<Pipeline>);
 
 #[derive(Clone)]
-struct Speller(Arc<Pipeline>);
+struct Speller {
+    pipeline: Arc<Pipeline>,
+    search_budget: NonZeroU64,
+}
 
 #[derive(Debug, Clone)]
 struct Language(Option<String>);
@@ -307,7 +310,9 @@ async fn speller_get(Data(lang): Data<&Language>) -> impl IntoResponse {
 /// Checks each word of `text`, as `spell.suggest` splits it, with suggestions
 /// for the correct words too.
 async fn spell(speller: &Speller, text: &str) -> Result<Vec<speller::SpellerResult>, String> {
-    let output = speller.0.run(json!({}), text.to_string()).await?;
+    let bundle = speller.pipeline.bundle().await;
+    let config = speller::config(&bundle, speller.search_budget)?;
+    let output = speller.pipeline.run(config, text.to_string()).await?;
     speller::results(output).map_err(|e| {
         format!("the {SPELLER_PIPELINE} pipeline did not answer as spell.suggest does: {e}")
     })
@@ -359,7 +364,7 @@ async fn speller_post(
 async fn health_check(req: &Request) -> impl IntoResponse {
     let works = |pipeline: Option<&Arc<Pipeline>>| pipeline.is_some_and(|p| !p.is_broken());
     if !works(req.data::<Grammar>().map(|g| &g.0))
-        || !works(req.data::<Speller>().map(|s| &s.0))
+        || !works(req.data::<Speller>().map(|s| &s.pipeline))
         || req.data::<Language>().is_none()
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -479,6 +484,14 @@ struct Cli {
     /// Bytes a request's body may have before it is answered with 413
     #[arg(long, env = "MAX_BODY_BYTES", default_value = "1048576")]
     max_body_bytes: usize,
+
+    /// Nodes a word's suggestion search in /speller may pop before stopping
+    #[arg(
+        long,
+        env = "SPELLER_SEARCH_BUDGET",
+        default_value_t = speller::DEFAULT_SEARCH_BUDGET
+    )]
+    speller_search_budget: NonZeroU64,
 }
 
 #[tokio::main]
@@ -517,6 +530,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .with_context(|| {
             format!("Failed to load the proofing bundle's {SPELLER_PIPELINE} pipeline")
         })?;
+    speller::config(&*speller.bundle().await, cli.speller_search_budget)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!("The proofing bundle's {SPELLER_PIPELINE} pipeline cannot be configured")
+        })?;
     let grammar = Pipeline::load(&path, None, searches)
         .await
         .context("Failed to load the proofing bundle's default pipeline")?;
@@ -550,7 +568,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     let app = routes()
         .data(Grammar(Arc::new(grammar)))
-        .data(Speller(Arc::new(speller)))
+        .data(Speller {
+            pipeline: Arc::new(speller),
+            search_budget: cli.speller_search_budget,
+        })
         .data(Language(cli.language))
         .data(TimeLimit(Duration::from_secs(cli.request_time_limit.get())))
         .before(move |request| limit_body(request, cli.max_body_bytes))
@@ -677,34 +698,23 @@ mod tests {
         std::fs::write(dir.join("transition"), transitions).unwrap();
     }
 
-    /// A speller that knows the one word `cat`, and may write a `k` as a `c` at
-    /// a weight of 5.1, to which divvun-fst adds 10 for a change to the first
-    /// letter.
-    pub(crate) async fn speller_of_cat() -> Speller {
+    /// A speller whose `spell.suggest` command is named `command_id`, with
+    /// `lexicon` and `errors` transducers, capped at `search_budget`.
+    async fn speller_with(
+        command_id: &str,
+        lexicon: &[(bool, &[Edge])],
+        errors: &[(bool, &[Edge])],
+        search_budget: NonZeroU64,
+    ) -> Speller {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");
-        write_thfst(
-            &assets.join("lexicon"),
-            &[
-                (false, &[(1, 1, 1, 0.0)]),
-                (false, &[(2, 2, 2, 0.0)]),
-                (false, &[(3, 3, 3, 0.0)]),
-                (true, &[]),
-            ],
-        );
-        let errors: [Edge; 5] = [
-            (1, 1, 0, 0.0),
-            (2, 2, 0, 0.0),
-            (3, 3, 0, 0.0),
-            (4, 4, 0, 0.0),
-            (4, 1, 0, 5.1),
-        ];
-        write_thfst(&assets.join("errors"), &[(true, &errors)]);
+        write_thfst(&assets.join("lexicon"), lexicon);
+        write_thfst(&assets.join("errors"), errors);
         let pipeline = json!({
             "entry": { "value_type": "string" },
-            "output": { "ref": "speller" },
+            "output": { "ref": command_id },
             "commands": {
-                "speller": {
+                command_id: {
                     "module": "spell",
                     "command": "suggest",
                     "args": {
@@ -719,7 +729,36 @@ mod tests {
         let bundle =
             json!({ "version": 1, "default": "speller", "pipelines": { "speller": pipeline } });
         std::fs::write(dir.path().join("pipeline.json"), bundle.to_string()).unwrap();
-        Speller(load(dir, 1).await)
+        Speller {
+            pipeline: load(dir, 1).await,
+            search_budget,
+        }
+    }
+
+    /// A speller that knows the one word `cat`, and may write a `k` as a `c` at
+    /// a weight of 5.1, to which divvun-fst adds 10 for a change to the first
+    /// letter.
+    pub(crate) async fn speller_of_cat() -> Speller {
+        let lexicon: [(bool, &[Edge]); 4] = [
+            (false, &[(1, 1, 1, 0.0)]),
+            (false, &[(2, 2, 2, 0.0)]),
+            (false, &[(3, 3, 3, 0.0)]),
+            (true, &[]),
+        ];
+        let errors: [Edge; 5] = [
+            (1, 1, 0, 0.0),
+            (2, 2, 0, 0.0),
+            (3, 3, 0, 0.0),
+            (4, 4, 0, 0.0),
+            (4, 1, 0, 5.1),
+        ];
+        speller_with(
+            "speller",
+            &lexicon,
+            &[(true, &errors)],
+            speller::DEFAULT_SEARCH_BUDGET,
+        )
+        .await
     }
 
     /// The default pipeline of the bundle in `dir`, which it keeps.
@@ -1110,5 +1149,172 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn speller_search_budget_defaults_and_rejects_zero() {
+        let default = Cli::try_parse_from(["divvun-worker-proofing", "se.drb"]).unwrap();
+        assert_eq!(
+            default.speller_search_budget,
+            speller::DEFAULT_SEARCH_BUDGET
+        );
+        assert_eq!(default.speller_search_budget.get(), 1_000_000);
+
+        let custom = Cli::try_parse_from([
+            "divvun-worker-proofing",
+            "--speller-search-budget",
+            "500000",
+            "se.drb",
+        ])
+        .unwrap();
+        assert_eq!(custom.speller_search_budget.get(), 500_000);
+
+        let zero = Cli::try_parse_from([
+            "divvun-worker-proofing",
+            "--speller-search-budget",
+            "0",
+            "se.drb",
+        ]);
+        assert!(zero.is_err(), "zero search budget must be rejected");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speller_config_targets_the_spell_suggest_command() {
+        let lexicon: [(bool, &[Edge]); 4] = [
+            (false, &[(1, 1, 1, 0.0)]),
+            (false, &[(2, 2, 2, 0.0)]),
+            (false, &[(3, 3, 3, 0.0)]),
+            (true, &[]),
+        ];
+        let errors: [Edge; 5] = [
+            (1, 1, 0, 0.0),
+            (2, 2, 0, 0.0),
+            (3, 3, 0, 0.0),
+            (4, 4, 0, 0.0),
+            (4, 1, 0, 5.1),
+        ];
+        let budget = NonZeroU64::new(123_456).unwrap();
+        let custom = speller_with("custom_suggest", &lexicon, &[(true, &errors)], budget).await;
+        let bundle = custom.pipeline.bundle().await;
+        assert_eq!(
+            speller::config(&bundle, budget),
+            Ok(json!({ "custom_suggest": { "search_budget": 123_456 } }))
+        );
+
+        let grammar = grammar().await;
+        let grammar_bundle = grammar.0.bundle().await;
+        assert_eq!(
+            speller::config(&grammar_bundle, budget),
+            Err("the bundle has no spell.suggest command".to_string())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_speller_search_budget_caps_suggestions_for_any_command_id() {
+        let lexicon: [(bool, &[Edge]); 4] = [
+            (false, &[(1, 1, 1, 0.0)]),
+            (false, &[(2, 2, 2, 0.0)]),
+            (false, &[(3, 3, 3, 0.0)]),
+            (true, &[]),
+        ];
+        let errors: [Edge; 5] = [
+            (1, 1, 0, 0.0),
+            (2, 2, 0, 0.0),
+            (3, 3, 0, 0.0),
+            (4, 4, 0, 0.0),
+            (4, 1, 0, 5.1),
+        ];
+
+        // Budget of 1 stops on the first node popped, before reaching "cat".
+        let tiny = speller_with(
+            "custom_suggest",
+            &lexicon,
+            &[(true, &errors)],
+            NonZeroU64::new(1).unwrap(),
+        )
+        .await;
+        let client = TestClient::new(routes().data(tiny).data(LONG));
+        assert_eq!(
+            post(&client, "/speller", "kat").await,
+            (
+                StatusCode::OK,
+                r#"{"text":"kat","results":[{"word":"kat","is_correct":false,"suggestions":[]}]}"#
+                    .to_string()
+            )
+        );
+
+        // The default budget finds "cat" on the same custom command id.
+        let default = speller_with(
+            "custom_suggest",
+            &lexicon,
+            &[(true, &errors)],
+            speller::DEFAULT_SEARCH_BUDGET,
+        )
+        .await;
+        let client = TestClient::new(routes().data(default).data(LONG));
+        assert_eq!(
+            post(&client, "/speller", "kat").await,
+            (
+                StatusCode::OK,
+                r#"{"text":"kat","results":[{"word":"kat","is_correct":false,"suggestions":[{"value":"cat","weight":15.1}]}]}"#
+                    .to_string()
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_word_on_a_looping_lexicon_stops_at_the_search_budget() {
+        // Lexicon accepting ("cat")+: 0 -c-> 1 -a-> 2 -t-> 3 (final), 3 -c-> 1.
+        let lexicon: [(bool, &[Edge]); 4] = [
+            (false, &[(1, 1, 1, 0.0)]),
+            (false, &[(2, 2, 2, 0.0)]),
+            (false, &[(3, 3, 3, 0.0)]),
+            (true, &[(1, 1, 1, 0.0)]),
+        ];
+        // Error model with identity, deletions, insertions, and substitutions
+        // (grouped by input symbol as write_thfst requires).
+        let errors: [Edge; 15] = [
+            (0, 1, 0, 2.0),
+            (0, 2, 0, 2.0),
+            (0, 3, 0, 2.0),
+            (1, 0, 0, 2.0),
+            (1, 1, 0, 0.0),
+            (1, 2, 0, 2.0),
+            (2, 0, 0, 2.0),
+            (2, 2, 0, 0.0),
+            (2, 3, 0, 2.0),
+            (3, 0, 0, 2.0),
+            (3, 1, 0, 2.0),
+            (3, 3, 0, 0.0),
+            (4, 0, 0, 2.0),
+            (4, 1, 0, 2.0),
+            (4, 4, 0, 0.0),
+        ];
+
+        let budget = NonZeroU64::new(500).unwrap();
+        let speller = speller_with("speller", &lexicon, &[(true, &errors)], budget).await;
+        let client = TestClient::new(routes().data(speller).data(LONG));
+
+        // A long repeated word with an unfixable tail would otherwise fan out
+        // across the looping lexicon until divvun-fst's 10M hard cap.
+        let dos_word = format!("{}kkkkk", "cat".repeat(41));
+        let started = std::time::Instant::now();
+        let (status, body) = post(&client, "/speller", &dos_word).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "budgeted search took too long: {:?}",
+            started.elapsed()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["results"][0]["word"], dos_word);
+        assert_eq!(parsed["results"][0]["is_correct"], false);
+
+        // Normal words on the same budgeted speller still work cleanly.
+        let (status, body) = post(&client, "/speller", "cat").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["results"][0]["is_correct"], true);
+        assert_eq!(parsed["results"][0]["suggestions"][0]["value"], "cat");
     }
 }
